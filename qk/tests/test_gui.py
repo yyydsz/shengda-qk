@@ -1082,11 +1082,13 @@ def test_password_login_success_clears_password_and_uid(
 ) -> None:
     """登录成功后：密码框清空、uid 作废（下次要重新取图）、会话被保存。"""
     server, config = json_env
-    win = window(config)
     # 顺序很关键：期望答案必须在**取图之前**设好 ——
     # mock 在 handle_kaptcha 里就把「当时」的答案记到该 uid 名下了，
     # 取完图再改 expected 对这张图无效。
+    # 而建窗/切到登录页就可能立刻取图，所以要在 ``window(config)`` **之前**设好，
+    # 否则会拿到一张「答案随机」的图，用例随机失败（历史 flake）。
     server.state.kaptcha_expected = "24"
+    win = window(config)
     win.tabs_login.setCurrentIndex(1)
     assert pump(gui_app, lambda: bool(win._captcha_uid), timeout=15)
 
@@ -1096,7 +1098,10 @@ def test_password_login_success_clears_password_and_uid(
     win.on_password_login()
 
     assert pump(gui_app, lambda: not win.is_busy(), timeout=25), "登录任务未结束"
-    assert win.edit_password.text() == "", "登录成功后应清空密码框"
+    # 直接等**结果**出现，而不是只看 is_busy()：任务线程刚派发时存在一个
+    # 「还没置忙」的瞬间，光判 is_busy 会提前返回（全量跑时是历史 flake）。
+    assert pump(gui_app, lambda: win.edit_password.text() == "", timeout=25), (
+        "登录成功后应清空密码框；界面日志：\n" + win.log_view.toPlainText())
     assert win.edit_captcha.text() == ""
     assert win._captcha_uid == "", "旧验证码已被消费，必须作废"
     assert "已登录" in win.label_session.text(), win.label_session.text()
@@ -1144,3 +1149,77 @@ def test_password_login_never_logs_the_password(
 
     assert secret not in win.log_view.toPlainText()
     assert win.label_session.text().find(secret) == -1
+
+
+# ==========================================================================
+# 「抢课 / 评教」双功能页签
+#
+# 登录后用户可选做哪件事：抢课仍是原来的五区布局，评教是新增的第二页。
+# 这里锁住三件事：页签结构、评教的**安全默认值**、以及失败时不崩。
+# ==========================================================================
+
+
+def test_function_tabs_expose_grab_and_pingjiao(gui_app: Any, json_env: Any, window: Any) -> None:
+    """顶部页签必须是「抢课 / 评教」两页，且五区 splitter 仍留在抢课页里。"""
+    _server, config = json_env   # make_env 返回 (server, config)
+    win = window(config)
+    tabs = win.tabs_function
+    assert tabs.count() == 2
+    assert [tabs.tabText(i) for i in range(2)] == ["抢课", "评教"]
+    assert tabs.widget(0).objectName() == "page_grab"
+    assert tabs.widget(1).objectName() == "page_pj"
+    # 五区必须还在抢课页内部：一旦被挂到根布局，就又回到「日志区被压扁」那次事故
+    assert win._splitter.parent() is tabs.widget(0)
+
+
+def test_pingjiao_rating_options_match_adapter(gui_app: Any, json_env: Any, window: Any) -> None:
+    """下拉框的档位码要与适配器的 ``RATING_CODES`` 一一对应（改名就会错档）。"""
+    from qk.adapters.pingjiao import RATING_CODES  # noqa: PLC0415 - 只在用例里需要
+
+    _server, config = json_env
+    win = window(config)
+    combo = win.combo_pj_rating
+    assert [combo.itemData(i) for i in range(combo.count())] == list(RATING_CODES)
+    assert combo.itemData(0) == "best"
+    labels = " ".join(combo.itemText(i) for i in range(combo.count()))
+    for word in ("优秀", "良好", "及格"):
+        assert word in labels
+
+
+def test_pingjiao_defaults_to_dry_run(gui_app: Any, json_env: Any, window: Any) -> None:
+    """评教是**写操作**：默认必须是演练态，间隔要给到能躲开频率锁。"""
+    _server, config = json_env
+    win = window(config)
+    assert win.chk_pj_dry.isChecked() is True
+    assert win.spin_pj_delay.value() == 8
+    assert win.btn_pj_stop.isEnabled() is False      # 没在跑，停止应为禁用
+    assert win.btn_pj_start.isEnabled() is True
+    assert win.table_pj.columnCount() == 3
+
+
+def test_fill_pingjiao_table_renders_states(gui_app: Any, json_env: Any, window: Any) -> None:
+    """待评/已评/成功/失败四种状态要能一眼分开。"""
+    _server, config = json_env
+    win = window(config)
+    win._fill_pj_table([
+        {"course_name": "高等数学（上）", "teacher_name": "张老师", "done": False},
+        {"course_name": "大学英语Ⅰ", "teacher_name": "李老师", "done": True},
+        {"course_name": "程序设计基础", "teacher_name": "王老师", "ok": True},
+        {"course_name": "数据结构", "teacher_name": "赵老师", "ok": False, "status": "FAILED"},
+    ])
+    rows = win.table_pj.rowCount()
+    assert rows == 4
+    assert [win.table_pj.item(r, 2).text() for r in range(rows)] == [
+        "待评", "已评", "成功", "失败（FAILED）"]
+
+
+def test_pingjiao_preview_without_session_reports_and_recovers(
+        gui_app: Any, json_env: Any, window: Any) -> None:
+    """没有缓存会话时：如实报错、按钮恢复、界面不卡死。"""
+    _server, config = json_env
+    win = window(config)
+    win.on_pj_preview()
+    assert pump(gui_app, lambda: not win.is_busy(), timeout=15)
+    assert win.btn_pj_preview.isEnabled() is True
+    text = win.pj_log.toPlainText()
+    assert "会话" in text or "登录" in text, f"评教日志没有解释原因：{text!r}"

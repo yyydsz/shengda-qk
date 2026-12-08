@@ -22,12 +22,19 @@ import re
 import shutil
 import tempfile
 import threading
+import time
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
 from .adapters.base import AdapterError, filter_excluded_attrs
 from .adapters.cas import CasLoginAdapter
 from .adapters.jwgl import build_course_adapter
+from .adapters.pingjiao import (
+    GRADE_BY_CODE,
+    RATING_CODES,
+    EvalError,
+    PingjiaoAdapter,
+)
 from .adapters.wechat import WeChatQrLoginAdapter
 from .config import AppConfig, ConfigError, CourseTarget, load_config
 from .grabber import Grabber
@@ -160,7 +167,8 @@ class GuiBackend:
         #: （实测发生过：在演示界面扫码一次，真实会话就被 mock 会话顶掉了）。
         self.mock = mock
         #: 各条网络路径**实际执行所在的线程 id**（供「不在主线程」的取证；只记录 id，不含敏感值）
-        self.thread_trace: dict[str, list[int]] = {"login": [], "query": [], "grab": []}
+        self.thread_trace: dict[str, list[int]] = {
+            "login": [], "query": [], "grab": [], "pingjiao": []}
 
     def _trace(self, kind: str) -> int:
         current = threading.get_ident()
@@ -395,6 +403,76 @@ class GuiBackend:
             logger=_traced_log,
         )
 
+    # ------------------------------------------------------------ 评教
+    def make_pingjiao(self, *, log: Callable[[str], None],
+                      stop_event: threading.Event | None = None) -> PingjiaoAdapter:
+        """组装评教适配器：复用缓存会话，并顺带建立评教模块的菜单上下文。"""
+        self._trace("pingjiao")
+        info = self.use_cached_session()
+        if not info["ok"]:
+            raise AdapterError(
+                f"需要先有可用会话（{info['reason']}）。请先点「扫码登录」保存会话。"
+            )
+        log(f"已复用缓存会话：{info.get('note', '')}")
+
+        def _traced_log(message: str) -> None:
+            self._trace("pingjiao")
+            log(message)
+
+        def _sleep(seconds: float) -> None:
+            """可被「停止」打断的等待：评教的请求间隔动辄 8~10 秒。"""
+            self._trace("pingjiao")
+            if stop_event is None:
+                time.sleep(seconds)
+                return
+            remaining = float(seconds)
+            while remaining > 0:
+                if stop_event.wait(min(remaining, 1.0)):
+                    raise EvalError("已停止：用户点了「停止」")
+                remaining -= 1.0
+
+        return PingjiaoAdapter(self.config, self.session, sleep=_sleep)
+
+    def pingjiao_evaluate(self, *, log: Callable[[str], None],
+                          stop_event: threading.Event | None = None,
+                          rating: str = "best", delay: float = 8.0,
+                          dry_run: bool = False) -> list[dict[str, Any]]:
+        """一键评教，返回逐门结果的字典列表（供界面填表）。"""
+        adapter = self.make_pingjiao(log=log, stop_event=stop_event)
+        adapter.ensure_session()
+        results = adapter.evaluate(
+            rating=rating, delay=delay, dry_run=dry_run,
+            stop_event=stop_event, log=log,
+        )
+        return [
+            {
+                "course_name": item.target.course_name,
+                "teacher_name": item.target.teacher_name,
+                "ok": bool(item.ok),
+                "status": item.status,
+                "message": item.message,
+                "total": item.total,
+            }
+            for item in results
+        ]
+
+    def pingjiao_preview(self, *, log: Callable[[str], None],
+                         stop_event: threading.Event | None = None) -> dict[str, Any]:
+        """只读预览：查轮次 + 列待评课程（不发任何写请求）。"""
+        adapter = self.make_pingjiao(log=log, stop_event=stop_event)
+        rnd = adapter.round()
+        if rnd is None:
+            return {"round": None, "targets": [], "pending": 0, "note": "当前没有评教轮次"}
+        targets = adapter.targets(rnd)
+        pending = [t for t in targets if not t.done]
+        log(f"轮次 {rnd.title}：待评 {len(pending)} 门 / 共 {len(targets)} 门")
+        return {
+            "round": rnd.as_dict(),
+            "targets": [t.as_dict() for t in targets],
+            "pending": len(pending),
+            "note": "",
+        }
+
 
 # --------------------------------------------------------------------------
 # 主窗口
@@ -469,6 +547,19 @@ class MainWindow:
                 central = QtWidgets.QWidget(self)
                 self.setCentralWidget(central)
                 root = QtWidgets.QVBoxLayout(central)
+
+                # ---- 顶层「功能」页签：登录后由用户选「抢课」还是「评教」 ----
+                # 两个功能都要教务会话，所以登录区（①）仍在「抢课」页里；
+                # 「评教」页复用同一份缓存会话，只是多走一次评教模块的菜单上下文。
+                self.tabs_function = QtWidgets.QTabWidget()
+                self.tabs_function.setObjectName("tabs_function")
+                root.addWidget(self.tabs_function, 1)
+
+                page_grab = QtWidgets.QWidget()
+                page_grab.setObjectName("page_grab")
+                grab_layout = QtWidgets.QVBoxLayout(page_grab)
+                grab_layout.setContentsMargins(0, 0, 0, 0)
+                self.tabs_function.addTab(page_grab, "抢课")
 
                 # ① 登录与会话
                 # 两种登录方式用**标签页**切换，而不是上下叠放：叠放会让①区高出一大截，
@@ -564,7 +655,7 @@ class MainWindow:
                 s_layout.addWidget(self.tabs_login)
 
                 splitter = QtWidgets.QSplitter(QtCore.Qt.Orientation.Vertical)
-                root.addWidget(splitter, 1)
+                grab_layout.addWidget(splitter, 1)
                 # ①区必须也进 splitter：早期它被 root.addWidget 直接挂在根布局上，
                 # 于是 splitter 里只有 4 个区（②③④⑤），①区却在外面独占约 250px，
                 # 把课程表格挤到只剩 ~50px 高（117 门课看起来「只有一行」）。
@@ -762,6 +853,87 @@ class MainWindow:
                 # 多余空间一律给日志区（抢课时最常盯的就是它）
                 splitter.setStretchFactor(4, 1)
 
+                # ==================== 页签二：评教 ====================
+                page_pj = QtWidgets.QWidget()
+                page_pj.setObjectName("page_pj")
+                pj_layout = QtWidgets.QVBoxLayout(page_pj)
+
+                box_pj = QtWidgets.QGroupBox("一键评教")
+                f_layout = QtWidgets.QVBoxLayout(box_pj)
+
+                self.label_pj_round = QtWidgets.QLabel("评价轮次：未查询")
+                self.label_pj_round.setObjectName("label_pj_round")
+                self.label_pj_round.setWordWrap(True)
+                f_layout.addWidget(self.label_pj_round)
+
+                opt_row = QtWidgets.QHBoxLayout()
+                self.combo_pj_rating = QtWidgets.QComboBox()
+                self.combo_pj_rating.setObjectName("combo_pj_rating")
+                for code, text in (("best", "全部优秀（最高档）"),
+                                   ("good", "全部良好"),
+                                   ("pass", "全部及格")):
+                    self.combo_pj_rating.addItem(text, code)
+                self.spin_pj_delay = QtWidgets.QSpinBox()
+                self.spin_pj_delay.setObjectName("spin_pj_delay")
+                self.spin_pj_delay.setRange(0, 120)
+                self.spin_pj_delay.setValue(8)
+                self.spin_pj_delay.setSuffix(" 秒")
+                self.spin_pj_delay.setToolTip(
+                    "两门课之间的间隔。服务端有频率锁（连发十余次会被锁约 50 秒），建议 ≥8 秒")
+                self.chk_pj_dry = QtWidgets.QCheckBox("演练（只解析、不提交）")
+                self.chk_pj_dry.setObjectName("chk_pj_dry")
+                self.chk_pj_dry.setChecked(True)
+                opt_row.addWidget(QtWidgets.QLabel("档位："))
+                opt_row.addWidget(self.combo_pj_rating)
+                opt_row.addSpacing(12)
+                opt_row.addWidget(QtWidgets.QLabel("间隔："))
+                opt_row.addWidget(self.spin_pj_delay)
+                opt_row.addSpacing(12)
+                opt_row.addWidget(self.chk_pj_dry)
+                opt_row.addStretch(1)
+                f_layout.addLayout(opt_row)
+
+                pj_btn_row = QtWidgets.QHBoxLayout()
+                self.btn_pj_preview = QtWidgets.QPushButton("查轮次 / 待评")
+                self.btn_pj_preview.setObjectName("btn_pj_preview")
+                self.btn_pj_start = QtWidgets.QPushButton("开始评教")
+                self.btn_pj_start.setObjectName("btn_pj_start")
+                self.btn_pj_stop = QtWidgets.QPushButton("停止")
+                self.btn_pj_stop.setObjectName("btn_pj_stop")
+                self.btn_pj_stop.setEnabled(False)
+                pj_btn_row.addWidget(self.btn_pj_preview)
+                pj_btn_row.addWidget(self.btn_pj_start)
+                pj_btn_row.addWidget(self.btn_pj_stop)
+                pj_btn_row.addStretch(1)
+                self.label_pj_hint = QtWidgets.QLabel(
+                    "提示：评教是写操作，请先「演练」确认待评清单与档位无误；"
+                    "学校要求「非常满意」不超过 1/3 的课程时可改选「良好」。")
+                self.label_pj_hint.setObjectName("label_pj_hint")
+                self.label_pj_hint.setWordWrap(True)
+                pj_btn_row.addWidget(self.label_pj_hint, 1)
+                f_layout.addLayout(pj_btn_row)
+
+                self.table_pj = QtWidgets.QTableWidget(0, 3)
+                self.table_pj.setObjectName("table_pj")
+                self.table_pj.setHorizontalHeaderLabels(("课程", "教师", "状态"))
+                self.table_pj.horizontalHeader().setSectionResizeMode(
+                    0, QtWidgets.QHeaderView.ResizeMode.Stretch)
+                self.table_pj.setEditTriggers(
+                    QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
+                self.table_pj.setMinimumHeight(160)
+                f_layout.addWidget(self.table_pj, 1)
+
+                self.pj_log = QtWidgets.QPlainTextEdit()
+                self.pj_log.setObjectName("pj_log")
+                self.pj_log.setReadOnly(True)
+                self.pj_log.setMaximumBlockCount(self.log_lines)
+                self.pj_log.setMinimumHeight(140)
+                f_layout.addWidget(self.pj_log)
+
+                pj_layout.addWidget(box_pj, 1)
+                self.tabs_function.addTab(page_pj, "评教")
+                self.tabs_function.currentChanged.connect(self.on_function_changed)
+
             # -------------------------------------------------- 授课形式过滤
             def _load_exclude_from_config(self) -> None:
                 """把 config 里的排除项回填到界面（勾选框 + 自定义输入框）。
@@ -853,12 +1025,21 @@ class MainWindow:
                 self.spin_max_courses.valueChanged.connect(self.on_max_courses_changed)
                 self.btn_start.clicked.connect(self.on_start)
                 self.btn_stop.clicked.connect(self.on_stop)
+                # 评教
+                self.btn_pj_preview.clicked.connect(self.on_pj_preview)
+                self.btn_pj_start.clicked.connect(self.on_pj_start)
+                self.btn_pj_stop.clicked.connect(self.on_pj_stop)
                 # 初始状态同步一次（配置里若已开启，提示文字要立刻显示）
                 self.on_online_only_changed(self.chk_online_only.isChecked())
 
             # -------------------------------------------------- 日志与状态
             def append_log(self, text: str) -> None:
-                self.log_view.appendPlainText(str(text))
+                text = str(text)
+                self.log_view.appendPlainText(text)
+                # 评教页有自己的日志框：同一条日志写两处，切页时都能看到上下文
+                pj_log = getattr(self, "pj_log", None)
+                if pj_log is not None:
+                    pj_log.appendPlainText(text)
 
             def set_mode(self, *, real: bool) -> None:
                 self.real_submit_confirmed = bool(real)
@@ -868,6 +1049,115 @@ class MainWindow:
 
             def set_session_label(self, text: str) -> None:
                 self.label_session.setText(text)
+
+            # -------------------------------------------------- 评教
+            def on_function_changed(self, index: int) -> None:
+                """在「抢课 / 评教」两个功能页之间切换时留一行日志。"""
+                if index < 0 or index >= self.tabs_function.count():
+                    return
+                self.append_log(f"已切换到「{self.tabs_function.tabText(index)}」功能页")
+
+            def _fill_pj_table(self, rows: list[dict[str, Any]]) -> None:
+                """把待评/结果清单刷进评教表格（课程 / 教师 / 状态）。"""
+                self.table_pj.setRowCount(0)
+                for row in rows or []:
+                    position = self.table_pj.rowCount()
+                    self.table_pj.insertRow(position)
+                    if "done" in row:
+                        status = "已评" if row.get("done") else "待评"
+                    elif row.get("ok") is True:
+                        status = "成功"
+                    elif row.get("ok") is False:
+                        status = f"失败（{row.get('status') or '未知'}）"
+                    else:
+                        status = ""
+                    values = (str(row.get("course_name") or ""),
+                              str(row.get("teacher_name") or ""),
+                              status)
+                    for column, text in enumerate(values):
+                        self.table_pj.setItem(
+                            position, column, QtWidgets.QTableWidgetItem(text))
+
+            def on_pj_preview(self) -> None:
+                """查评教轮次与待评清单（只读，不发写请求）。"""
+                if self.is_busy():
+                    self.append_log("还有任务在跑，等它结束再查评教")
+                    return
+                self.btn_pj_preview.setEnabled(False)
+                self.run_task(self.backend.pingjiao_preview, name="查评教轮次",
+                              with_helpers=True, on_done=self._after_pj_preview)
+
+            def _after_pj_preview(self, info: Any) -> None:
+                self.btn_pj_preview.setEnabled(True)
+                if not isinstance(info, dict):
+                    return
+                rnd = info.get("round") or {}
+                if not rnd:
+                    self.label_pj_round.setText(
+                        f"评价轮次：{info.get('note') or '当前没有评教任务'}")
+                    self._fill_pj_table([])
+                    return
+                state = "已开放" if rnd.get("open") else "未开放"
+                window = rnd.get("window") or "时间未知"
+                self.label_pj_round.setText(
+                    f"评价轮次：{rnd.get('title') or rnd.get('code')}（{state}；{window}）")
+                self._fill_pj_table(list(info.get("targets") or []))
+
+            def confirm_pj_submit(self, count: int) -> bool:
+                """真实提交前的二次确认；取消则一个写请求都不发。"""
+                box = QtWidgets.QMessageBox(self)
+                box.setWindowTitle("确认提交评教")
+                box.setIcon(QtWidgets.QMessageBox.Icon.Warning)
+                box.setText(
+                    f"将向教务系统**真实提交**教学评价（当前待评 {count} 门）。\n"
+                    "评价提交后通常不能修改，确认继续吗？")
+                yes = box.addButton("确定提交", QtWidgets.QMessageBox.ButtonRole.AcceptRole)
+                box.addButton("取消", QtWidgets.QMessageBox.ButtonRole.RejectRole)
+                box.exec()
+                return box.clickedButton() is yes
+
+            def on_pj_start(self) -> None:
+                """开始一键评教：先演练/确认，再交给后台线程。"""
+                if self.is_busy():
+                    self.append_log("还有任务在跑，等它结束再开始评教")
+                    return
+                dry = self.chk_pj_dry.isChecked()
+                rating = str(self.combo_pj_rating.currentData() or "best")
+                delay = float(self.spin_pj_delay.value())
+                grade = GRADE_BY_CODE.get(RATING_CODES.get(rating, "01"), rating)
+                if not dry and not self.confirm_pj_submit(self.table_pj.rowCount()):
+                    self.append_log("已取消：没有提交任何评分")
+                    return
+                self.btn_pj_start.setEnabled(False)
+                self.btn_pj_preview.setEnabled(False)
+                self.btn_pj_stop.setEnabled(True)
+                self.append_log(
+                    f"开始评教：档位「{grade}」，间隔 {delay:g}s，"
+                    + ("演练（不提交任何评分）" if dry else "真实提交"))
+
+                def job(*, log: Callable[[str], None], stop_event: threading.Event) -> Any:
+                    return self.backend.pingjiao_evaluate(
+                        log=log, stop_event=stop_event,
+                        rating=rating, delay=delay, dry_run=dry)
+
+                self.run_task(job, name="评教", with_helpers=True, on_done=self._after_pj_run)
+
+            def _after_pj_run(self, results: Any) -> None:
+                self.btn_pj_start.setEnabled(True)
+                self.btn_pj_preview.setEnabled(True)
+                self.btn_pj_stop.setEnabled(False)
+                rows = [row for row in (results or []) if isinstance(row, dict)]
+                if rows:
+                    self._fill_pj_table(rows)
+                ok = sum(1 for row in rows if row.get("ok"))
+                self.append_log(f"评教任务结束：{ok}/{len(rows)} 门成功")
+
+            def on_pj_stop(self) -> None:
+                for worker in self.workers:
+                    if worker.isRunning():
+                        worker.stop_event.set()
+                self.append_log("已请求停止评教：正在等当前这一门结束")
+                self.btn_pj_stop.setEnabled(False)
 
             # -------------------------------------------------- 线程工具
             def run_task(self, fn: Callable[..., Any], *, name: str = "任务",
@@ -892,6 +1182,11 @@ class MainWindow:
             def _task_finished(self, worker: Any) -> None:
                 self.btn_start.setEnabled(True)
                 self.btn_stop.setEnabled(False)
+                # 评教任务失败时不会走 on_done，这里兜底把按钮放回去
+                if getattr(worker, "task_name", "") in ("评教", "查评教轮次"):
+                    self.btn_pj_start.setEnabled(True)
+                    self.btn_pj_preview.setEnabled(True)
+                    self.btn_pj_stop.setEnabled(False)
                 if getattr(worker, "task_name", "") == "查询课程":
                     self._query_idle = True
                 self.append_log(f"[{worker.task_name}] 结束")
@@ -1014,6 +1309,9 @@ class MainWindow:
                     # 登录成功后**自动查询**（用户要求：第二步不必再手动点「查询」）。
                     # 用 singleShot(0) 推迟一拍：此刻登录线程还没完全退出，
                     # 直接调 on_query() 会被 is_busy() 挡掉、静默什么都不做。
+                    self.append_log(
+                        "登录成功：顶部页签可选「抢课」或「评教」"
+                        "（评教需另走一次评教模块的菜单上下文，首次点「查轮次 / 待评」会自动完成）")
                     QtCore.QTimer.singleShot(0, lambda: self._auto_query("登录成功"))
                 else:
                     message = (result or {}).get("message", "登录未成功") if isinstance(result, dict) else "登录未成功"

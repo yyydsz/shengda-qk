@@ -134,6 +134,19 @@ class MockConfig:
     kingosoft_kcfw: str = "zxggrx"
     kingosoft_lcid: str = "35732179068578980275991"
     kingosoft_table_id: str = "2568"
+    # ---------------------------------------------------------------- 评教
+    #: 待评课程 (课程名, 教师名, 课程号)。真实系统里「操作」列是「评价」= 未评
+    pingjiao_courses: tuple[tuple[str, str, str], ...] = (
+        ("高等数学（上）", "张老师", "01000001"),
+        ("大学英语Ⅰ", "李老师", "01000002"),
+        ("程序设计基础", "王老师", "01000003"),
+    )
+    #: 启动时即视为「已评」的课程名（「操作」列显示「查看」）
+    pingjiao_done: tuple[str, ...] = ()
+    #: 评价轮次是否处于开放时间
+    pingjiao_open: bool = True
+    #: ``>0`` 时第 N 次提交起返回「请求太过频繁」的锁定页（0 表示不限流）
+    pingjiao_rate_limit_after: int = 0
 
     @classmethod
     def default(cls, **overrides: Any) -> "MockConfig":
@@ -202,6 +215,10 @@ class MockState:
         self.kingosoft_menu_context: str = ""
         # Kingosoft 写操作的解密后的最后一条参数（供用例断言）
         self.kingosoft_last_write: str = ""
+        # 评教：已提交的课程名 / 提交次数（真实系统里提交后「操作」列变「查看」）
+        self.initial_pingjiao_saved = list(config.pingjiao_done)
+        self.pingjiao_saved: list[str] = list(config.pingjiao_done)
+        self.pingjiao_saves: int = 0
 
     def reset(self) -> None:
         """把状态还原到服务启动时的样子（供测试用例之间隔离使用）。"""
@@ -221,6 +238,8 @@ class MockState:
             self.kaptcha_answers.clear()
             self.kingosoft_menu_context = ""
             self.kingosoft_last_write = ""
+            self.pingjiao_saved = list(self.initial_pingjiao_saved)
+            self.pingjiao_saves = 0
 
     # ------------------------------------------------------------- 会话
     def issue_session(self) -> str:
@@ -354,6 +373,22 @@ KINGOSOFT_INVALID_ACCESS = (
     '<html><head><base href="/"><title>错误:无效访问请求</title></head>'
     "<body>错误:无效访问请求</body></html>"
 )
+
+#: 评教档位码 → 中文名（01 最高，是本校的「优秀」）
+PINGJIA_GRADE_TEXT: dict[str, str] = {
+    "01": "优秀", "02": "良好", "03": "及格", "04": "不及格"}
+
+
+def _pingjiao_field(body: Mapping[str, str], suffix: str) -> str:
+    """按字段名**后缀**取值。
+
+    真实表单的隐藏域带 ``wspjZbpjWjdcForm.`` 前缀，而前缀不该在业务代码里写死 ——
+    适配器用后缀写入，这里也用后缀读回，两边才对得上。
+    """
+    for key, value in body.items():
+        if key == suffix or key.endswith(f".{suffix}"):
+            return str(value or "")
+    return ""
 
 #: Kingosoft：选课页（真实 31481 字节；这里保留可识别的表单骨架）
 KINGOSOFT_XK_PAGE = (
@@ -701,6 +736,145 @@ class MockHandler(BaseHTTPRequestHandler):
                                    ensure_ascii=False),
                    content_type="text/plain;charset=UTF-8")
 
+    # ------------------------------------------------------------- 评教
+    def handle_pingjiao_round(self, body: Mapping[str, str]) -> None:
+        """评教轮次：**必须带 pjzt_m=20**，否则返回真实系统的 ``{"status":"5000"}``。
+
+        带对参数时真实系统返回的是一段 ``<option value='{json}'>`` 片段
+        （前端 ``$('#pjlc').html(data)`` 填进下拉框），这里照做。
+        """
+        if str(body.get("pjzt_m") or "") != "20":
+            return self._json(200, {"status": "5000"})
+        config = self.state.config
+        if not config.pingjiao_open:
+            return self._send(200, "<select id='pjlc'></select>",
+                              content_type="text/html;charset=UTF-8")
+        payload = {
+            "lcdm": "2026001",
+            "lcqc": "2026-2027学年第一学期期中评教",
+            "qsrq": "2026-11-23 00:00",
+            "jsrq": "2026-12-11 00:00",
+            "sfkpsj": "1",
+            "sfzbpj": "1",
+            "sfwjpj": "0",
+            "pjfsbz": "0",
+            "qyxjkc": "",
+            "xn": config.kingosoft_year,
+            "xq_m": config.kingosoft_term,
+        }
+        html = ("<select id='pjlc'><option value='"
+                + json.dumps(payload, ensure_ascii=False) + "'>"
+                + payload["lcqc"] + "</option></select>")
+        self._send(200, html, content_type="text/html;charset=UTF-8")
+
+    def handle_pingjiao_table(self, query: str, body: Mapping[str, str]) -> None:
+        """待评列表（tableId=50058）：每行「操作」列是 ``jxpj('{json}','0')``。
+
+        已评过的行同一位置变成「查看」—— 适配器就是靠这个区分 ``done``。
+        """
+        params = parse_qs(query)
+        if params.get("tableId", [""])[0] != "50058":
+            return self._json(404, {"code": "PI_INVALID_TABLE"})
+        config = self.state.config
+        rows: list[str] = []
+        for index, (course, teacher, code) in enumerate(config.pingjiao_courses, start=1):
+            done = course in self.state.pingjiao_saved
+            payload = {
+                "xm": teacher,
+                "kcmc": course,
+                "kcdm": code,
+                "xf": "3.0",
+                "pjlb_m": "01",
+                "skbjdm": f"PJXB{index:03d}",
+                "yhdm": config.student_id,
+                "zbmb_m": "013",
+                "pjlc": "2026001",
+                "pjzt_m": "20",
+            }
+            # 已评行与未评行**结构相同**，只把「操作」两个字换成「查看」——
+            # 适配器正是靠这个文字判断 ``done``；若这里直接给个纯 <a>，
+            # 已评课程会从解析结果里凭空消失，`done` 也就永远测不到。
+            label = "查看" if done else "评价"
+            action = ("<a href='#' onclick=\"jxpj('"
+                      + json.dumps(payload, ensure_ascii=False).replace("'", "&#39;")
+                      + "','0')\">" + label + "</a>")
+            rows.append("<tr>"
+                        f"<td>{teacher}</td><td>{course}</td><td>{code}</td>"
+                        "<td>3.0</td><td>2026-2027-1</td>"
+                        f"<td>{action}</td></tr>")
+        html = ("<table id='wspjTable'><thead><tr><th>教师</th><th>课程</th>"
+                "<th>课程号</th><th>学分</th><th>学期</th><th>操作</th></tr></thead>"
+                "<tbody>" + "".join(rows) + "</tbody></table>")
+        self._send(200, html, content_type="text/html;charset=UTF-8")
+
+    def handle_pingjiao_form(self, query: dict[str, str]) -> None:
+        """评分表单：服务端渲染的隐藏域 + 每个指标 4 个 radio。
+
+        radio 的 value 是 ``分数@指标码@档位码``，档位码 ``01`` 是「优秀」。
+        """
+        course = query.get("kcmc", "")
+        teacher = query.get("xm", "")
+        template = query.get("zbmb_m", "013") or "013"
+        items = (
+            ("教学态度认真，备课充分", 9.5),
+            ("讲课思路清晰，重点突出", 9.5),
+            ("能及时答疑，耐心指导", 9.0),
+            ("作业与考核安排合理", 8.0),
+            ("总体印象", 9.5),
+        )
+        rows: list[str] = []
+        for index, (title, top) in enumerate(items):
+            radios: list[str] = []
+            for grade, score in (("01", top), ("02", round(top * 0.8, 2)),
+                                 ("03", round(top * 0.6, 2)), ("04", round(top * 0.4, 2))):
+                radios.append(
+                    f"<input type='radio' name='cj{index}' "
+                    f"value='{score}@ZB{index + 1:02d}@{grade}'>{PINGJIA_GRADE_TEXT[grade]}"
+                )
+            rows.append(f"<tr><td id='pjxx{index}'>{index + 1}、{title}</td>"
+                        f"<td>{''.join(radios)}</td></tr>")
+        hidden = "".join([
+            f"<input type='hidden' id='zbSize' name='zbSize' value='{len(items)}'>",
+            f"<input type='hidden' id='zbmb' name='zbmb' value='{template}'>",
+            "<input type='hidden' name='wspjZbpjWjdcForm.commitZB' value=''>",
+            f"<input type='hidden' name='wspjZbpjWjdcForm.zbmb_m' value='{template}'>",
+            "<input type='hidden' name='wspjZbpjWjdcForm.wjmb_m' value=''>",
+            "<input type='hidden' name='wspjZbpjWjdcForm.pjlc_m' value='2026001'>",
+            f"<input type='hidden' name='wspjZbpjWjdcForm.kcmc_m' value='{course}'>",
+            f"<input type='hidden' name='wspjZbpjWjdcForm.xm_m' value='{teacher}'>",
+        ])
+        html = ("<html><body><form id='frmReport'>" + hidden
+                + "<table><tbody>" + "".join(rows) + "</tbody></table>"
+                + "<input type='hidden' name='totalcj' value=''>"
+                + "</form></body></html>")
+        self._send(200, html, content_type="text/html;charset=UTF-8")
+
+    def handle_pingjiao_save(self, body: Mapping[str, str]) -> None:
+        """提交评分：成功回 ``{"status":"200","message":"操作成功!"}``。
+
+        ``pingjiao_rate_limit_after > 0`` 时，第 N 次起返回真实系统那张
+        「错误:请求太过频繁 … 锁定时间还有0分50秒！」的 200 错误页。
+        """
+        with self.state.lock:
+            self.state.pingjiao_saves += 1
+            attempt = self.state.pingjiao_saves
+        limit = self.state.config.pingjiao_rate_limit_after
+        # ``pingjiao_rate_limit_after=N`` 的语义是「**第 N 次之后**开始限流」，
+        # 所以第 N 次本身要放行（用 > 而不是 >=，否则 N=1 时一次都提交不了）。
+        if limit and attempt > limit:
+            page = ("<html><head><title>错误:请求太过频繁</title></head><body>"
+                    "<h2>错误:请求太过频繁</h2>"
+                    "<p>您的账号因访问频繁锁定，锁定时间还有0分50秒！</p></body></html>")
+            return self._send(200, page, content_type="text/html;charset=UTF-8")
+        commit = _pingjiao_field(body, "commitZB")
+        if not commit:
+            return self._json(200, {"status": "500", "message": "评分项不能为空，请重新评价"})
+        course = _pingjiao_field(body, "kcmc_m")
+        with self.state.lock:
+            if course and course not in self.state.pingjiao_saved:
+                self.state.pingjiao_saved.append(course)
+        self._json(200, {"status": "200", "message": "操作成功!"})
+
     # ------------------------------------------------------------- 路由
     def do_GET(self) -> None:  # noqa: N802 - 基类命名
         parsed = urlparse(self.path)
@@ -738,6 +912,10 @@ class MockHandler(BaseHTTPRequestHandler):
             return self.handle_portal(query)
         if path == "/student/wsxk.zx.html":
             return self.handle_kingosoft_xk_page()
+        # ---------------------------------------------------------- 评教
+        if path in ("/student/wspj_tjzbpj_wjdcb_pj.jsp",
+                    "/student/wspj_tjzbpj_wjdcb.jsp"):
+            return self.handle_pingjiao_form(query)
         return self._json(404, {"code": "NOT_FOUND", "message": f"未知路径 {path}"})
 
     def do_POST(self) -> None:  # noqa: N802 - 基类命名
@@ -760,12 +938,20 @@ class MockHandler(BaseHTTPRequestHandler):
         # ---------------------------------------------------------- 青果 Kingosoft
         if path == "/frame/normalusemenu/getBreadcrumbsInfoNew.action":
             return self.handle_kingosoft_menu(parsed.query)
-        if path == "/taglib/DataTable.jsp":
-            return self.handle_kingosoft_table(parsed.query, body)
         if path == "/jw/common/saveElectiveCourse.action":
             return self.handle_kingosoft_save(body)
         if path == "/jw/common/cancelElectiveCourse.action":
             return self.handle_kingosoft_cancel(body)
+        # ---------------------------------------------------------- 评教
+        if path == "/jw/wspjZbpjWjdc/getPjlcInfo.action":
+            return self.handle_pingjiao_round(body)
+        if path == "/jw/wspjZbpjWjdc/save.action":
+            return self.handle_pingjiao_save(body)
+        if path == "/taglib/DataTable.jsp":
+            table_id = parse_qs(parsed.query).get("tableId", [""])[0]
+            if table_id == "50058":
+                return self.handle_pingjiao_table(parsed.query, body)
+            return self.handle_kingosoft_table(parsed.query, body)
         return self._json(404, {"code": "NOT_FOUND", "message": f"未知路径 {path}"})
 
     # ------------------------------------------------------------- 微信扫码
