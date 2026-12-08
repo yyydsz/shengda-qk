@@ -1,6 +1,22 @@
-# qk —— 郑州升达经贸管理学院教务系统抢课工具
+<div align="center">
+
+# qk
+
+**郑州升达经贸管理学院 · 教务系统抢课 / 评教工具**
+
+青果 Kingosoft · CAS 微信扫码登录 · 命令行 + PyQt6 图形界面
+
+[![Python](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![tests](https://img.shields.io/badge/tests-452%20passed-2ea44f)](qk/tests)
+[![license](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+![platform](https://img.shields.io/badge/platform-Windows-0078D4?logo=windows&logoColor=white)
+[![GUI](https://img.shields.io/badge/GUI-PyQt6-41CD52?logo=qt&logoColor=white)](#图形界面gui)
+[![mock](https://img.shields.io/badge/mock-offline%20ready-8A2BE2)](#如何用-mock-自测)
+
+</div>
 
 用 Python 写成，**同时提供命令行和图形界面**（GUI 见 [图形界面](#图形界面gui)），面向学校统一门户 <https://my.shengda.edu.cn/>。
+登录之后能干两件事：**抢课**，以及**评教**。
 
 > ⚠️ 请只用于自己的账号，并遵守学校教务系统的使用规定。脚本内置了请求间隔限速与
 > 失败退避，请不要把间隔调成 0 —— 抢课期间把服务器打挂，谁都选不上课。
@@ -18,18 +34,20 @@
 
 ## 目录
 
-- [功能](#功能)
-- [快速开始](#快速开始)
-- [图形界面（GUI）](#图形界面gui)
-- [配置](#配置)
-- [命令](#命令)
-- [接口现状](#接口现状)
-- [评教（学生评教）](#评教学生评教)
-- [当前实现适配范围](#当前实现适配范围)
-- [如何用 mock 自测](#如何用-mock-自测)
-- [校园网下首次联调步骤](#校园网下首次联调步骤)
-- [出错了怎么办](#出错了怎么办)
-- [设计要点](#设计要点)
+| 章节 | 内容 |
+| --- | --- |
+| [功能](#功能) | 一页看懂能做什么 |
+| [快速开始](#快速开始) | 两条路：图形界面 / 命令行 |
+| [图形界面（GUI）](#图形界面gui) | 两个页签、控件说明、截图 |
+| [配置](#配置) | `config.yaml` 每个字段 |
+| [命令](#命令) | 子命令与参数速查 |
+| [接口现状](#接口现状) | 哪些已实测、哪些还没 |
+| [评教（学生评教）](#评教学生评教) | 五步链路、频率锁、实测边界 |
+| [当前实现适配范围](#当前实现适配范围) | 已适配 / 未适配的清楚边界 |
+| [如何用 mock 自测](#如何用-mock-自测) | 没有校园网也能跑通全流程 |
+| [校园网下首次联调步骤](#校园网下首次联调步骤) | 第一次真跑时的核对清单 |
+| [出错了怎么办](#出错了怎么办) | 常见报错对照 |
+| [设计要点](#设计要点) | 为什么这么写 |
 
 ---
 
@@ -991,3 +1009,14 @@ tools/
 - **如实上报**：服务端回「已经选过」不会被记成「抢中」；退课没成功也不会谎报成「按配置跳过」。
 - **脱敏优先**：`password`/`token`/`cookie`/`session`/`ticket` 之类的**叶子**键在打印与日志中一律打码，
   容器键（如 `cookies`）保持可读以便排错；URL 里的 `ticket` 参数也会被替换。
+
+---
+
+<p align="center">
+  <sub>
+    <a href="#qk">⬆ 回到顶部</a> ·
+    <a href="#目录">目录</a> ·
+    <a href="https://github.com/yyydsz/shengda-qk">GitHub</a> ·
+    MIT License © 2026 yyydsz
+  </sub>
+</p>
