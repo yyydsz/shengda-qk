@@ -916,8 +916,14 @@ class MainWindow:
                 self.table_pj = QtWidgets.QTableWidget(0, 3)
                 self.table_pj.setObjectName("table_pj")
                 self.table_pj.setHorizontalHeaderLabels(("课程", "教师", "状态"))
-                self.table_pj.horizontalHeader().setSectionResizeMode(
+                pj_header = self.table_pj.horizontalHeader()
+                # 课程名最长，让它吃掉剩余宽度；教师/状态给固定宽度，别被挤成一条
+                pj_header.setSectionResizeMode(
                     0, QtWidgets.QHeaderView.ResizeMode.Stretch)
+                for _col, _width in ((1, 160), (2, 90)):
+                    pj_header.setSectionResizeMode(
+                        _col, QtWidgets.QHeaderView.ResizeMode.Fixed)
+                    self.table_pj.setColumnWidth(_col, _width)
                 self.table_pj.setEditTriggers(
                     QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
                 self.table_pj.setMinimumHeight(160)
