@@ -72,12 +72,17 @@ _RATE_HINTS = ("请求太过频繁", "访问频繁", "账号因访问频繁", "�
 _RATE_WAIT = re.compile(r"锁定时间还有\s*(\d+)\s*分\s*(\d+)\s*秒")
 _DEAD_SESSION_HINTS = ("无效访问请求", "未登录", "请重新登录", "会话已失效", "请先登录")
 
-#: ``jxpj('{...}','0')`` —— 待评行的操作链接
+#: 待评行的操作链接。真实页面是
+#: ``<a href='javascript:void(0)' onclick='parent.jxpj("{\"xn\":\"2026\",...}","0")'>评价</a>``
+#: —— JSON 用**双引号**包、内层引号转义成 ``\"``；早期的单引号写法
+#: ``jxpj('{...}','0')`` 也一并容忍，避免换环境就哑掉。
 _TARGET_LINK = re.compile(
-    r"<a[^>]*jxpj\(\s*'(?P<payload>\{[^']*\})'\s*,\s*'(?P<mode>\d+)'\s*\)[^>]*>"
-    r"(?P<label>.*?)</a>",
+    r"<a[^>]*jxpj\(\s*(?P<q>['\"])(?P<payload>\{.*?\})(?P=q)\s*,\s*"
+    r"(?P<mq>['\"]?)(?P<mode>\d+)(?P=mq)\s*\)[^>]*>(?P<label>.*?)</a>",
     re.IGNORECASE | re.DOTALL,
 )
+#: 原始 ``jxpj(`` 出现次数 —— 用来识别「页面有行、却一行都没解析出来」
+_JXPJ_CALL = "jxpj("
 #: ``<option value='{...}'>轮次名称</option>``
 _ROUND_OPTION = re.compile(
     r"<option[^>]*value='(?P<payload>\{[^']*\})'[^>]*>(?P<label>.*?)</option>",
@@ -566,7 +571,15 @@ class PingjiaoAdapter:
             headers={"Referer": self._url(EVAL_PAGE_PATH)},
         )
         text = self._guard(result, "拉待评列表")
-        return parse_targets(text)
+        rows = parse_targets(text)
+        if not rows:
+            calls = text.count(_JXPJ_CALL)
+            if calls:
+                # 有评价链接却解析不出课程：别让它静默变成「0 门待评」。
+                raise EvalError(
+                    f"待评列表解析为 0 行，但响应里仍有 {calls} 个评价链接——"
+                    "接口格式可能已变化，请对照真实响应更新解析器")
+        return rows
 
     # ------------------------------------------------------------ 3. 表单
     def form(self, target: EvalTarget, rnd: EvalRound) -> EvalForm:

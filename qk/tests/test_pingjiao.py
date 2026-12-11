@@ -22,6 +22,7 @@ import pytest
 
 from qk.adapters.pingjiao import (
     RATING_CODES,
+    EvalError,
     EvalTarget,
     PingjiaoAdapter,
     RateLimitedError,
@@ -38,7 +39,8 @@ TGT = "TGT-pingjiao-1"
 
 
 # ---------------------------------------------------------------------------
-# HTML 片段（形状照抄真实页面：单引号属性 + jxpj 内联 JSON）
+# HTML 片段：``_target_row`` 是单引号变体，``_target_row_real`` 照抄真实响应
+# （双引号包 JSON + 转义内层引号 + ``parent.jxpj``）——两种写法都必须能解析
 # ---------------------------------------------------------------------------
 
 def _round_html(**payload: Any) -> str:
@@ -66,6 +68,15 @@ def _target_row(payload: dict[str, Any], label: str = "评价") -> str:
             "<td><a href='#' onclick=\"jxpj('%s','0')\">%s</a></td></tr>"
             % (payload.get("xm", ""), payload.get("kcmc", ""), payload.get("kcdm", ""),
                encoded, label))
+
+
+def _target_row_real(payload: dict[str, Any], label: str = "评价") -> str:
+    """照抄真实响应：``parent.jxpj("{\\"xn\\":\\"2026\\",...}","0")``。"""
+    escaped = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).replace(
+        '"', '\\"')
+    return ("<td id='tr0_wjdc' name='wjdc' align='center' >"
+            "<a href='javascript:void(0)' onclick='parent.jxpj(\""
+            + escaped + "\",\"0\")'>" + label + "</a></td>")
 
 
 _PAYLOAD_A = {
@@ -161,6 +172,29 @@ def test_parse_targets_ignores_rows_without_jxpj_call() -> None:
     html = ("<table><tbody>" + _target_row(_PAYLOAD_A)
             + "<tr><td colspan='6'><a href='#'>首页</a></td></tr></tbody></table>")
     assert len(parse_targets(html)) == 1
+
+
+def test_parse_targets_accepts_real_double_quoted_shape() -> None:
+    """真实页面是 ``parent.jxpj("{\\"xn\\":...}","0")``：双引号包 JSON、内层转义。
+
+    2026-12-11 用真实响应复现的 bug：页面里有 11 个 ``jxpj(``，但旧正则只认
+    单引号写法，一行都匹配不上 → 解析结果为空 → GUI 显示「0 门待评」。
+    """
+    html = ("<table><tbody><tr>" + _target_row_real(_PAYLOAD_A)
+            + "</tr><tr>" + _target_row_real(_PAYLOAD_B, "查看") + "</tr></tbody></table>")
+    targets = parse_targets(html)
+    assert [t.course_name for t in targets] == ["高等数学（上）", "大学英语Ⅰ"]
+    assert [t.done for t in targets] == [False, True]
+    assert targets[0].teacher_name == "张老师"
+    assert targets[0].payload["pjlc"] == "2026001"
+
+
+def test_parse_targets_accepts_unquoted_mode_argument() -> None:
+    """``jxpj('{...}',0)``（mode 没加引号）也不能哑掉。"""
+    encoded = json.dumps(_PAYLOAD_A, ensure_ascii=False)
+    html = ("<tr><td><a href='#' onclick=\"jxpj('%s',0)\">评价</a></td></tr>" % encoded)
+    targets = parse_targets(html)
+    assert len(targets) == 1 and targets[0].course_name == "高等数学（上）"
 
 
 def test_parse_form_reads_hidden_fields_and_options() -> None:
@@ -408,3 +442,39 @@ def test_evaluate_honors_only_filter(pj: tuple[PingjiaoAdapter, Any]) -> None:
     results = adapter.evaluate(delay=0, only=["英语"], log=lambda _m: None)
     assert [r.target.course_name for r in results] == ["大学英语Ⅰ"]
     assert list(server.state.pingjiao_saved) == ["大学英语Ⅰ"]
+
+
+def test_targets_fails_loudly_when_rows_exist_but_parse_to_zero(
+    pj: tuple[PingjiaoAdapter, Any], monkeypatch: Any,
+) -> None:
+    """页面里有 ``jxpj`` 链接却解析出 0 行时，必须报错而不是静默「0 门待评」。
+
+    这是 2026-12-11 那次事故的护栏：格式一变，旧正则静默返回空列表，
+    GUI 就显示「0 门待评」，看上去像「已经全评完了」，实际一门都没读到。
+    """
+    import qk.adapters.pingjiao as mod
+
+    adapter, _server = pj
+    rnd = adapter.round()
+    assert rnd is not None
+
+    monkeypatch.setattr(mod, "parse_targets", lambda _html: [])
+    with pytest.raises(EvalError) as excinfo:
+        adapter.targets(rnd)
+    assert "解析为 0 行" in str(excinfo.value)
+
+
+def test_targets_returns_empty_when_page_really_has_no_pending(
+    pj: tuple[PingjiaoAdapter, Any], monkeypatch: Any,
+) -> None:
+    """真的没有待评（页面一个 ``jxpj`` 都没有）时返回空列表，不能误报。"""
+    import qk.adapters.pingjiao as mod
+
+    adapter, _server = pj
+    rnd = adapter.round()
+    assert rnd is not None
+
+    monkeypatch.setattr(mod, "parse_targets", lambda _html: [])
+    monkeypatch.setattr(mod, "_JXPJ_CALL", "no-such-marker")
+    assert adapter.targets(rnd) == []
+

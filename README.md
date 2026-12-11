@@ -7,7 +7,7 @@
 青果 Kingosoft · CAS 微信扫码登录 · 命令行 + PyQt6 图形界面
 
 [![Python](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white)](https://www.python.org/)
-[![tests](https://img.shields.io/badge/tests-452%20passed-2ea44f)](qk/tests)
+[![tests](https://img.shields.io/badge/tests-456%20passed-2ea44f)](qk/tests)
 [![license](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 ![platform](https://img.shields.io/badge/platform-Windows-0078D4?logo=windows&logoColor=white)
 [![GUI](https://img.shields.io/badge/GUI-PyQt6-41CD52?logo=qt&logoColor=white)](#图形界面gui)
@@ -767,9 +767,15 @@ python tools\verify_submit.py --course 01261231             # 真提交一次 + 
 | --- | --- | --- |
 | 1. 打开评教首页 | `GET /student/wspj_tjzbpj_wjdcb.jsp` | 左侧轮次、右侧待评表；页面自带 `taglib/DataTable.jsp` 与 `wspjZbpjWjdc/*.action` 的模板 |
 | 2. 取轮次 | `POST /jw/wspjZbpjWjdc/getPjlcInfo.action` | body **必须带 `pjzt_m=20`**（模板 id，少这个参数会回 `{"status":"5000"}`）。响应是 `<option value='{json}'>`，`lcData` 里是 `lcdm/qsrq/jsrq/sfkpsj/sfzbpj/sfwjpj/xn/xq_m/pjfsbz/qyxjkc` |
-| 3. 列待评 | `GET ../taglib/DataTable.jsp?tableId=50058&fre=1` | HTML 表格。每门课的「操作」列就是答案：`jxpj('{json}','0')` = 待评，`<a href='#'>查看</a>` = 已评 |
+| 3. 列待评 | `POST ../taglib/DataTable.jsp?tableId=50058&fre=1` | HTML 表格。每门课的「操作」列就是答案：`parent.jxpj("{\"xn\":\"2026\",…}","0")` = 待评，文字「查看」= 已评 |
 | 4. 取表单 | `GET /student/wspj_tjzbpj_wjdcb_pj.jsp?…` | 隐藏域 `zbSize`（指标数）、`zbmb`（模板号）与 `wspjZbpjWjdcForm.*`；每项一组 radio `name='cj{i}' value='分数@zbdm@djdm'` |
 | 5. 提交 | `POST /jw/wspjZbpjWjdc/save.action` | 表单字段 + `commitZB=分数@zbdm@djdm;…` + `zbmb_m={<zbmb>}`；成功回 `{"status":"200","message":"操作成功!"}` |
+
+> ⚠️ **「0 门待评」的坑**：待评行的 `onclick` 是
+> `parent.jxpj("{\"xn\":\"2026\",…}","0")` —— JSON 用**双引号**包、内层引号转义成 `\"`。
+> 早先按单引号写正则，结果一行都匹配不上，「解析到 0 行」被当成「没有待评课程」，
+> 界面上看起来就像「已经全评完了」。现在解析器同时容忍单/双引号与未加引号的 mode，
+> 并且在**响应里还有 `jxpj(` 却解析出 0 行**时直接报错，不再静默归零。
 
 **档位与得分**：`优秀=01` / `良好=02` / `及格=03`。本校当前模板 `013` 是 12 项
 （8 项×9.5 + 4 项×4.75），所以「全部优秀」= **95 分**，「全部良好」= 80 分，「全部及格」= 60 分。
@@ -869,15 +875,16 @@ python -X utf8 -m pytest qk/tests/ -q
 ```
 
 - 已验证环境：**Python 3.12.7 + pytest 8.3.4 + requests 2.34.2 + PyYAML 6.0.3**
-- 当前结果：`452 passed`（全离线，不访问任何真实主机；`test_mock_tests_never_touch_real_hosts`
-  会断言 mock 用例中不出现 `shengda.edu.cn`）。按文件分布（合计 452）：
+- 当前结果：`456 passed`（全离线，不访问任何真实主机；`test_mock_tests_never_touch_real_hosts`
+  会断言 mock 用例中不出现 `shengda.edu.cn`）。按文件分布（合计 456）：
   - `qk/tests/test_adapters.py`（97）：CAS 与教务适配、响应解析、写参数金标准回归
   - `qk/tests/test_config.py`（65）：配置加载、校验、脱敏
   - `qk/tests/test_grabber.py`（54）：抢课编排（找课 → 判重 → 提交 → 重试）
   - `qk/tests/test_qr_render.py`（54）：二维码 PNG 解码、模块采样、三档终端渲染（含真实二维码回归夹具）
   - `qk/tests/test_gui.py`（44）：界面后端状态机、忙碌态、自动查询边界、抢课/评教两页签（含 docs/gui-*.png 的可重放产出）
   - `qk/tests/test_wechat_adapter.py`（43）：扫码协议（取码→轮询→建会话）与失败语义
-  - `qk/tests/test_pingjiao.py`（20）：评教的解析与提交——轮次/待评/表单解析、档位算分、
+  - `qk/tests/test_pingjiao.py`（24）：评教的解析与提交——轮次/待评/表单解析（含真实页面的
+    双引号 `parent.jxpj` 形状与「有链接却解析 0 行」的护栏）、档位算分、
     `commitZB` 拼装、演练不落库、已评跳过、限流等待后继续、失败不中断、`only` 过滤
   - `qk/tests/test_net.py`（19）：限速、退避重试、会话复用
   - `qk/tests/test_e2e.py`（13）：自己起 mock、自己写配置并直接调用 `main()`，

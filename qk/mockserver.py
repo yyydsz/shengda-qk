@@ -795,9 +795,13 @@ class MockHandler(BaseHTTPRequestHandler):
             # 适配器正是靠这个文字判断 ``done``；若这里直接给个纯 <a>，
             # 已评课程会从解析结果里凭空消失，`done` 也就永远测不到。
             label = "查看" if done else "评价"
-            action = ("<a href='#' onclick=\"jxpj('"
-                      + json.dumps(payload, ensure_ascii=False).replace("'", "&#39;")
-                      + "','0')\">" + label + "</a>")
+            # 形状**照抄真实页面**：外层单引号属性 + ``parent.jxpj("{\"xn\":...}","0")``。
+            # 这里若图省事写成 ``jxpj('{...}','0')``，测试会陪着 bug 一起绿——
+            # 真实页面用的是「双引号包 JSON + 内层引号转义」，两种写法都得能解析。
+            escaped = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).replace(
+                '"', '\\"')
+            action = ("<a href='javascript:void(0)' onclick='parent.jxpj(\""
+                      + escaped + "\",\"0\")'>" + label + "</a>")
             rows.append("<tr>"
                         f"<td>{teacher}</td><td>{course}</td><td>{code}</td>"
                         "<td>3.0</td><td>2026-2027-1</td>"
