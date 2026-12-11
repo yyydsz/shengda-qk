@@ -238,9 +238,14 @@ python -m qk gui --screenshot 图.png    # 离屏渲染一张窗口截图后退�
 | 档位 | 全部优秀 / 全部良好 / 全部及格（默认「全部优秀」） |
 | 请求间隔 | 两次提交之间最少等几秒，默认 **8 秒**；服务端有频率锁，别调太小 |
 | 演练（只解析、不提交） | **默认勾选**。先演练确认能解析到轮次和指标，再取消勾选真提交 |
-| 查轮次 / 待评 | 只读：查轮次 + 列待评课程（已评的显示「已评」） |
+| 查轮次 / 待评 | 只读：查轮次 + 列出全部课程（已评的标「已评」，待评的标「待评」） |
 | 开始评教 | 弹二次确认，确认后逐门提交；运行中可点「停止」 |
 | 评教日志 | 只读，和左边的运行日志同步滚动 |
+
+评教表格是**四列**（课程 / 教师 / 状态 / 得分），四列都按 `Stretch` 平分宽度，
+窗口拉宽时一起变宽，不会在右边留一块空白；所有单元格居中对齐。
+「得分」列的取舍见[评教一节的说明](#评教学生评教)——服务端不回传已评分数，
+所以只有本工具算过的课程才有数字，其余显示 `—`。
 
 > 学校那边对「非常满意（90–100 分）」的占比有要求（**尽量控制在 1/3 以内，最多不超过 1/2**），
 > 全选「优秀」属于个人选择，工具不会替你做这个判断 —— 它只保证按你选的档位**如实**提交。
@@ -481,13 +486,27 @@ python -m qk grab --use-session --once         # 只试一轮，失败即退出
 
 ### 失败原因（服务端**照样返回 HTTP 200**，原因在 `data.code`）
 
-| `data.code` | 含义 | 实测方式 |
-| --- | --- | --- |
-| `NOUSER` | 账号不存在 | 用乱填的学号登录 |
-| `CODEFALSE` | 验证码为空或错误 | 故意不填验证码 |
+全部原因码来自**学校前端 bundle 的分支表**（`app.*.js` 里 `if("FALSE"==y)…` 那一段，
+2026-12-11 读取）；其中 `NOUSER` / `CODEFALSE` 另有实测：
 
-其它码（例如密码错误的码）**尚未实测到，因此不猜、不编**，一律原样回显
-`code` 让用户能看到并反馈。界面上登录失败会**自动换一张验证码** ——
+| `data.code` | 含义 | 备注 |
+| --- | --- | --- |
+| `FALSE` | 账号或密码错误（前端兜底码） | 前端文案「请检查账号密码是否正确」 |
+| `PASSERROR` | **密码错误** | `data` 是 `"阈值,已错次数"`，工具会翻成「已连续错误 n 次，累计 m 次将被锁定」；两数相等即「账号已被锁定」 |
+| `NOUSER` | 账号不存在 | 前端文案「用户名或者密码错误」；工具同样不明说账号是否存在（避免探测），实测确认 |
+| `USERNOTONLY` | 账号不唯一 | |
+| `USERDISABLED` | 账号被停用 | |
+| `USERLOCK` | 账号锁定至某时刻 | `data` 前 11 个字符是固定前缀，其后是解锁时间，工具会截出来 |
+| `CODEFALSE` | 验证码为空或错误 | 实测确认 |
+| `NOREGISTER` | 未开通 | |
+| `NOAUTHORIZATION` | 无权限 | |
+| `ISMODIFYPASS` | 首次登录需改密码 | |
+| `ISPHONEOREMAILORANSWER` | 需先绑定手机/邮箱/密保 | |
+| `NETWORKCOMMITMENT` | 需签网络使用承诺书 | |
+| `TWOVERIFY` | 需二次验证 | |
+
+不在表里的码仍然**原样回显** `code` 并提示「原因码未知，请把这条反馈给开发者」——
+宁可难看，也不编一个假的失败原因。界面上登录失败会**自动换一张验证码** ——
 失败后旧 uid 已被消费，不换就永远登不上。
 
 > 日志与界面**只出现账号，绝不打印密码**（有专门的测试守着）。
@@ -767,7 +786,7 @@ python tools\verify_submit.py --course 01261231             # 真提交一次 + 
 | --- | --- | --- |
 | 1. 打开评教首页 | `GET /student/wspj_tjzbpj_wjdcb.jsp` | 左侧轮次、右侧待评表；页面自带 `taglib/DataTable.jsp` 与 `wspjZbpjWjdc/*.action` 的模板 |
 | 2. 取轮次 | `POST /jw/wspjZbpjWjdc/getPjlcInfo.action` | body **必须带 `pjzt_m=20`**（模板 id，少这个参数会回 `{"status":"5000"}`）。响应是 `<option value='{json}'>`，`lcData` 里是 `lcdm/qsrq/jsrq/sfkpsj/sfzbpj/sfwjpj/xn/xq_m/pjfsbz/qyxjkc` |
-| 3. 列待评 | `POST ../taglib/DataTable.jsp?tableId=50058&fre=1` | HTML 表格。每门课的「操作」列就是答案：`parent.jxpj("{\"xn\":\"2026\",…}","0")` = 待评，文字「查看」= 已评 |
+| 3. 列待评 | `POST ../taglib/DataTable.jsp?tableId=50058&fre=1` | HTML 表格。每门课的「操作」列就是答案：`parent.jxpj("{\"xn\":\"2026\",…}","0")` + 文字「评价」= 待评；`…,"1")` + 文字「查看」= 已评。两种行都带完整的 `jxpj` payload（唯一区别是最后那个 mode 与链接文字） |
 | 4. 取表单 | `GET /student/wspj_tjzbpj_wjdcb_pj.jsp?…` | 隐藏域 `zbSize`（指标数）、`zbmb`（模板号）与 `wspjZbpjWjdcForm.*`；每项一组 radio `name='cj{i}' value='分数@zbdm@djdm'` |
 | 5. 提交 | `POST /jw/wspjZbpjWjdc/save.action` | 表单字段 + `commitZB=分数@zbdm@djdm;…` + `zbmb_m={<zbmb>}`；成功回 `{"status":"200","message":"操作成功!"}` |
 
@@ -779,6 +798,11 @@ python tools\verify_submit.py --course 01261231             # 真提交一次 + 
 
 **档位与得分**：`优秀=01` / `良好=02` / `及格=03`。本校当前模板 `013` 是 12 项
 （8 项×9.5 + 4 项×4.75），所以「全部优秀」= **95 分**，「全部良好」= 80 分，「全部及格」= 60 分。
+
+> 📌 **为什么「已评」的分数大多显示 `—`**：服务端**不回传**已评分数——列表页只说「查看」，
+> 点进去的详情页 `oldscore` 恒为 `0`、`oldpjdj` 是空串，也没有任何预选 radio。
+> 所以界面「得分」列只在**本工具自己算过**时才有数字（提交/演练时的 `plan.total`），
+> 历史上已评的课程一律显示 `—`，不猜也不编。想复核某门课，用演练模式跑一遍就能看到它现在会得多少分。
 
 ### 频率锁（必须按串行提交）
 
@@ -875,13 +899,14 @@ python -X utf8 -m pytest qk/tests/ -q
 ```
 
 - 已验证环境：**Python 3.12.7 + pytest 8.3.4 + requests 2.34.2 + PyYAML 6.0.3**
-- 当前结果：`456 passed`（全离线，不访问任何真实主机；`test_mock_tests_never_touch_real_hosts`
-  会断言 mock 用例中不出现 `shengda.edu.cn`）。按文件分布（合计 456）：
+- 当前结果：`459 passed`（全离线，不访问任何真实主机；`test_mock_tests_never_touch_real_hosts`
+  会断言 mock 用例中不出现 `shengda.edu.cn`）。按文件分布（合计 459）：
   - `qk/tests/test_adapters.py`（97）：CAS 与教务适配、响应解析、写参数金标准回归
   - `qk/tests/test_config.py`（65）：配置加载、校验、脱敏
   - `qk/tests/test_grabber.py`（54）：抢课编排（找课 → 判重 → 提交 → 重试）
   - `qk/tests/test_qr_render.py`（54）：二维码 PNG 解码、模块采样、三档终端渲染（含真实二维码回归夹具）
-  - `qk/tests/test_gui.py`（44）：界面后端状态机、忙碌态、自动查询边界、抢课/评教两页签（含 docs/gui-*.png 的可重放产出）
+  - `qk/tests/test_gui.py`（46）：界面后端状态机、忙碌态、自动查询边界、抢课/评教两页签、
+    评教表格四列全 Stretch 与居中对齐、已评分数的本地复用（含 docs/gui-*.png 的可重放产出）
   - `qk/tests/test_wechat_adapter.py`（43）：扫码协议（取码→轮询→建会话）与失败语义
   - `qk/tests/test_pingjiao.py`（24）：评教的解析与提交——轮次/待评/表单解析（含真实页面的
     双引号 `parent.jxpj` 形状与「有链接却解析 0 行」的护栏）、档位算分、
@@ -894,7 +919,8 @@ python -X utf8 -m pytest qk/tests/ -q
     落盘 → 复用抢中」并覆盖未启用/过期/超时/不可达/缓存过期/无缓存，
     另含两条独立脱敏断言（终端输出无 Cookie 值、缓存脱敏视图无 Cookie 值）
   - `qk/tests/test_wechat_cli.py`（12）：**mock 真跑命令行**——扫码成功、会话缓存与复用、四类扫码失败
-  - `qk/tests/test_cas_password_login.py`（11）：账号密码登录 + 图片验证码（含失败后自动换图）
+  - `qk/tests/test_cas_password_login.py`（12）：账号密码登录 + 图片验证码（含失败后自动换图）、
+    失败原因码映射（`NOUSER`/`PASSERROR` 及其「已错 n 次」与锁定文案）
   - `qk/tests/test_cas_rsa.py`（7）：登录页 RSA 密码加密，用浏览器真实密文做逐字符比对
 - 依赖版本锁定在 `requirements.txt`（运行）与 `requirements-dev.txt`（测试）
 
