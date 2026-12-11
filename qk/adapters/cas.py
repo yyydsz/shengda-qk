@@ -615,15 +615,47 @@ class CasLoginAdapter(LoginAdapter):
         )
 
     #: 登录失败时服务端在 ``data.code`` 里给的原因码 → 给用户看的话。
-    #: **只收录实测确认过的**（2026-10-15 用假凭据真打接口得到）：
-    #:   * ``NOUSER``     —— 账号不存在（乱填学号）
-    #:   * ``CODEFALSE``  —— 验证码为空/错误（故意不填验证码）
-    #: 其它码（例如密码错误的码）**尚未实测到，因此不猜、不编**，
-    #: 一律原样回显 ``code`` 让用户能看到并反馈。
+    #: 来源：2026-12-11 直接读学校统一认证前端 bundle
+    #: （``/assets/js/app.78d128023b5d815dab68.js``，模块 141446 附近的
+    #: ``if("FALSE"==y)…else if("CODEFALSE"==y)…`` 分支表），逐条对应其前端文案；
+    #: 另外 2026-10-15 用假凭据真打接口实测过 ``NOUSER`` / ``CODEFALSE``。
+    #: 表里没有的码不猜、不编，一律原样回显 ``code`` 让用户反馈。
     _LOGIN_CODE_HINTS: Mapping[str, str] = {
-        "NOUSER": "账号不存在（请核对学号）",
+        "FALSE": "账号或密码不正确",
+        "PASSERROR": "密码错误",
+        "NOUSER": "账号或密码不正确",
+        "USERNOTONLY": "账号不唯一，请联系管理员处理",
+        "USERDISABLED": "账号已被停用，请联系管理员处理",
+        "USERLOCK": "账号已被锁定",
         "CODEFALSE": "验证码错误或已过期（点「换一张」重新获取再填）",
+        "NOREGISTER": "该账号尚未开通此项服务",
+        "NOAUTHORIZATION": "该账号没有该应用的访问权限",
+        "ISMODIFYPASS": "首次登录，需先修改密码",
+        "ISPHONEOREMAILORANSWER": "需先绑定手机 / 邮箱 / 密保问题",
+        "NETWORKCOMMITMENT": "需先签署网络使用承诺书",
+        "TWOVERIFY": "需完成二次验证",
     }
+
+    @staticmethod
+    def _code_extra(code: str, raw: Any) -> str:
+        """把 ``PASSERROR`` / ``USERLOCK`` 夹带的进度信息翻成人话（没有就返回空串）。
+
+        * ``PASSERROR`` 的 ``data`` 形如 ``"5,4"``：前一个数是允许的错误次数，
+          后一个数是已经错的次数，两者相等即意味着账号已锁（前端同一套判断）。
+        * ``USERLOCK`` 的 ``data`` 前 11 个字符是固定前缀，之后才是解锁时间。
+        """
+        text = str(raw or "").strip()
+        if not text:
+            return ""
+        if code == "PASSERROR" and "," in text:
+            threshold, current = (part.strip() for part in text.split(",", 1))
+            if threshold and threshold == current:
+                return f"，已连续错误 {current} 次，账号已被锁定"
+            return f"，已连续错误 {current} 次，累计 {threshold} 次将被锁定"
+        if code == "USERLOCK":
+            unlock_at = text[11:].strip() if len(text) > 11 else ""
+            return f"，解锁时间 {unlock_at}" if unlock_at else ""
+        return ""
 
     @classmethod
     def _login_failure_reason(cls, response: Any) -> str:
@@ -637,9 +669,12 @@ class CasLoginAdapter(LoginAdapter):
         code = str(data.get("code") or "").strip()
         if not code:
             return ""
-        hint = cls._LOGIN_CODE_HINTS.get(code.upper(), "")
-        detail = f"（{hint}）" if hint else "（原因码未知，请把这条反馈给开发者）"
-        return f"登录被拒绝：服务端返回 {code}{detail}"
+        upper = code.upper()
+        hint = cls._LOGIN_CODE_HINTS.get(upper, "")
+        if not hint:
+            return f"登录被拒绝：服务端返回 {code}（原因码未知，请把这条反馈给开发者）"
+        extra = cls._code_extra(upper, data.get("data"))
+        return f"登录被拒绝：服务端返回 {code}（{hint}{extra}）"
 
     @staticmethod
     def _response_keys(response: Any) -> list[str]:

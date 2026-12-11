@@ -149,7 +149,7 @@ def test_missing_captcha_uid_reports_codefalse(mock_server, config_factory) -> N
 
 
 def test_unknown_user_reports_nouser(mock_server, config_factory) -> None:
-    """账号不存在 → NOUSER，提示要能指向「核对学号」。"""
+    """账号不存在 → NOUSER。真实系统故意不区分「无此账号」与「密码错」，提示随它。"""
     config = config_factory(mock_server.base_url)
     adapter = _adapter(config)
     mock_server.state.kaptcha_expected = "24"
@@ -159,11 +159,15 @@ def test_unknown_user_reports_nouser(mock_server, config_factory) -> None:
         adapter.login_with_password("99999999999", "whatever", "24", captcha_uid=uid)
     message = str(excinfo.value)
     assert "NOUSER" in message
-    assert "账号" in message
+    assert "账号或密码不正确" in message
 
 
-def test_wrong_password_reports_raw_code(mock_server, config_factory) -> None:
-    """密码错误：真实原因码未实测到，因此**原样回显**让用户能看到并反馈。"""
+def test_wrong_password_reports_passerror(mock_server, config_factory) -> None:
+    """密码错误 → 真实系统回 ``PASSERROR``，``data`` 是「阈值,已错次数」。
+
+    前端把这两个数翻成「已连续错误 n 次，累计 m 次将被锁定」，我们也得这么说，
+    否则用户只看到一串原因码，会以为工具坏了。
+    """
     config = config_factory(mock_server.base_url)
     adapter = _adapter(config)
     mock_server.state.kaptcha_expected = "24"
@@ -172,7 +176,28 @@ def test_wrong_password_reports_raw_code(mock_server, config_factory) -> None:
     with pytest.raises(AuthError) as excinfo:
         adapter.login_with_password(
             mock_server.config.student_id, "definitely-not-the-password", "24", captcha_uid=uid)
-    assert "PWDERR" in str(excinfo.value)
+    message = str(excinfo.value)
+    assert "PASSERROR" in message
+    assert "密码错误" in message
+    assert "已连续错误 1 次" in message
+    assert "5 次将被锁定" in message
+
+
+def test_wrong_password_enough_times_reports_locked(mock_server, config_factory) -> None:
+    """错够阈值次数后 ``data`` 两个数相等，提示要变成「账号已被锁定」。"""
+    config = config_factory(mock_server.base_url)
+    mock_server.config.password_attempt_limit = 2
+    adapter = _adapter(config)
+    messages = []
+    for _ in range(2):
+        mock_server.state.kaptcha_expected = "24"
+        uid, _ = adapter.fetch_captcha()
+        with pytest.raises(AuthError) as excinfo:
+            adapter.login_with_password(
+                mock_server.config.student_id, "wrong", "24", captcha_uid=uid)
+        messages.append(str(excinfo.value))
+    assert "已连续错误 1 次，累计 2 次将被锁定" in messages[0]
+    assert "已连续错误 2 次，账号已被锁定" in messages[1]
 
 
 def test_captcha_answer_is_single_use(mock_server, config_factory) -> None:

@@ -120,6 +120,9 @@ class MockConfig:
     rest_tickets_enabled: bool = True
     #: True 时第一步返回的 ticket 是**无效**的（用于验证"一次运行内改走第二步"）
     rest_inline_ticket_invalid: bool = False
+    #: 账号密码登录允许连续输错的次数（真实系统在 ``PASSERROR`` 的 ``data`` 里
+    #: 回传 ``"阈值,已错次数"``，够数即锁定）
+    password_attempt_limit: int = 5
     # ---------------------------------------------------------------- 青果 Kingosoft
     #: 写操作加密用的临时 DES 密钥与服务端时间戳（真实系统由 /frame/homepage 下发）
     kingosoft_temp_key: str = "mockkey123456"
@@ -211,6 +214,8 @@ class MockState:
         self.kaptcha_answers: dict[str, str] = {}
         #: 当前该填的验证码答案（mock 可指定；None 表示随机一道两位数以内的算式）
         self.kaptcha_expected: str | None = None
+        #: 账号密码登录连续输错的次数（真实系统用 ``PASSERROR`` 的 ``data`` 回传进度）
+        self.password_attempts: int = 0
         # 青果 Kingosoft：菜单上下文（真实系统里缺它就会报「无效访问请求」）
         self.kingosoft_menu_context: str = ""
         # Kingosoft 写操作的解密后的最后一条参数（供用例断言）
@@ -236,6 +241,7 @@ class MockState:
             self.qr_polls.clear()
             self.tgt_users.clear()
             self.kaptcha_answers.clear()
+            self.password_attempts = 0
             self.kingosoft_menu_context = ""
             self.kingosoft_last_write = ""
             self.pingjiao_saved = list(self.initial_pingjiao_saved)
@@ -1077,10 +1083,13 @@ class MockHandler(BaseHTTPRequestHandler):
         if login_type is None:
             login_type = "3"
 
-        def reject(code: str) -> None:
+        def reject(code: str, *, detail: str | None = None) -> None:
+            data: dict[str, str] = {"code": code}
+            if detail is not None:
+                data["data"] = detail
             self._negotiated({
                 "meta": {"success": True, "statusCode": 200, "message": "ok"},
-                "data": {"code": code},
+                "data": data,
             })
 
         # ---- 账号密码登录：先验验证码，再验账号，最后验密码 ----
@@ -1098,7 +1107,14 @@ class MockHandler(BaseHTTPRequestHandler):
             from .adapters.cas_rsa import encrypt_password  # noqa: PLC0415
 
             if password != encrypt_password(config.password):
-                return reject("PWDERR")
+                # 真实系统回 ``PASSERROR``，并把「阈值,已错次数」放在 data.data 里，
+                # 前端据此显示「已连续错误 n 次，累计 m 次将被锁定」。
+                with self.state.lock:
+                    self.state.password_attempts += 1
+                    attempts = self.state.password_attempts
+                return reject("PASSERROR", detail=f"{config.password_attempt_limit},{attempts}")
+            with self.state.lock:
+                self.state.password_attempts = 0
             return self._issue_rest_session(user, body.get("service") or "")
 
         # ---- 扫码建会话：明文密码 ----
