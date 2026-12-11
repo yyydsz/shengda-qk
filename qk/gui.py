@@ -578,11 +578,13 @@ class MainWindow:
                 qr_row.setContentsMargins(4, 4, 4, 4)
                 self.label_qr = QtWidgets.QLabel("未获取二维码")
                 self.label_qr.setObjectName("label_qr")
-                # 二维码只在登录时看一次，日志区却是全程都在看 —— 所以把这里收窄，
-                # 把高度让给⑤运行日志（用户反馈「日志窗口太小」）。
-                # 108px 仍能扫码：服务端原图 220x220，等比缩小后微信照样识别；
-                # 再大就会把①区顶高，连带把窗口撑过屏幕可用高度（~1032）。
-                self.label_qr.setFixedSize(108, 108)
+                # 二维码是「手机伸过去扫」的目标，太小会让人反复对焦（用户反馈
+                # 「展示框太小」）。服务端出图 220x220，这里放大到 180（原来只有
+                # 108），手机上是一眼能认的大小。
+                # 上限卡在 180：①会话区与⑤日志在同一列，二维码每长高一点都会抬高
+                # 窗口的最小高度；五区下限之和 970、窗口最小 1033，已经贴着本机屏幕
+                # 可用高度（~1032）。再大窗口下沿就顶进任务栏了。
+                self.label_qr.setFixedSize(180, 180)
                 self.label_qr.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
                 self.label_qr.setFrameShape(QtWidgets.QFrame.Shape.Box)
                 qr_row.addWidget(self.label_qr)
@@ -830,15 +832,18 @@ class MainWindow:
                 self.log_view.setObjectName("log_view")
                 self.log_view.setReadOnly(True)
                 self.log_view.setMaximumBlockCount(self.log_lines)
-                # 日志是抢课时盯得最多的地方：给它一个**较高**的下限，
+                # 日志是抢课时盯得最多的地方：给它一个不低于 200px 的下限，
                 # 否则会被其它区的最小高度挤到只剩十来行。
-                # 为腾出空间：①区二维码 150→128px、「只抢网课」控件并入
-                # 「开始/停止」那一行（不单独占行）。想要更大可以把分隔条往上拖。
+                # 默认高度由 _splitter_sizes 给到 400，这里只是兜底下限。
+                # 「只抢网课」控件已并入「开始/停止」那一行（不单独占行）。
                 # 注意：五个区的最小高度之和必须 ≤ 屏幕可用高度（~1032），
-                # 否则 Qt 会把窗口撑高、超出屏幕下沿。实测各值下限之和为
-                # ①185 + ②216 + ③137 + ④119 + ⑤280 = 937，客户端 1011；
-                # 再加标题栏约 31px 刚好卡在 1042 > 1032 —— 于是收到 260。
-                self.log_view.setMinimumHeight(260)
+                # 否则 Qt 会把窗口撑高、超出屏幕下沿。当前各值下限之和
+                # ①257（二维码放大到 180 之后）+ ②216 + ③137 + ④120 + ⑤240 = 970，
+                # 窗口最小高度 1033，与放大前（①185 + ⑤300 = 1021）基本持平 ——
+                # 二维码多占的 72px 是从日志区的**下限**里挪出来的（260 → 200，
+                # 200px 仍够看清 15 行）；日志默认份额仍是 400（见 _splitter_sizes），
+                # 只有把窗口往小拖时才会显示得比原来矮。
+                self.log_view.setMinimumHeight(200)
                 l_layout.addWidget(self.log_view)
                 splitter.addWidget(box_log)
 
