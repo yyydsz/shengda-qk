@@ -1194,23 +1194,57 @@ def test_pingjiao_defaults_to_dry_run(gui_app: Any, json_env: Any, window: Any) 
     assert win.spin_pj_delay.value() == 8
     assert win.btn_pj_stop.isEnabled() is False      # 没在跑，停止应为禁用
     assert win.btn_pj_start.isEnabled() is True
-    assert win.table_pj.columnCount() == 3
+    assert win.table_pj.columnCount() == 4
+    assert [win.table_pj.horizontalHeaderItem(c).text()
+            for c in range(win.table_pj.columnCount())] == [
+                "课程", "教师", "状态", "得分"]
+
+
+def test_pingjiao_table_columns_share_the_width(gui_app: Any, json_env: Any,
+                                                window: Any) -> None:
+    """四列必须都是 Stretch：窗口拉宽时一起变宽，否则右边留一大块空白。"""
+    _server, config = json_env
+    win = window(config)
+    header = win.table_pj.horizontalHeader()
+    for column in range(win.table_pj.columnCount()):
+        assert (header.sectionResizeMode(column)
+                == QtWidgets.QHeaderView.ResizeMode.Stretch)
 
 
 def test_fill_pingjiao_table_renders_states(gui_app: Any, json_env: Any, window: Any) -> None:
-    """待评/已评/成功/失败四种状态要能一眼分开。"""
+    """待评/已评/成功/失败四种状态要能一眼分开，且四列内容都居中对齐。"""
     _server, config = json_env
     win = window(config)
     win._fill_pj_table([
         {"course_name": "高等数学（上）", "teacher_name": "张老师", "done": False},
         {"course_name": "大学英语Ⅰ", "teacher_name": "李老师", "done": True},
-        {"course_name": "程序设计基础", "teacher_name": "王老师", "ok": True},
+        {"course_name": "程序设计基础", "teacher_name": "王老师", "ok": True, "total": 95},
         {"course_name": "数据结构", "teacher_name": "赵老师", "ok": False, "status": "FAILED"},
     ])
     rows = win.table_pj.rowCount()
     assert rows == 4
     assert [win.table_pj.item(r, 2).text() for r in range(rows)] == [
         "待评", "已评", "成功", "失败（FAILED）"]
+    # 得分只有「本工具算过」的才有：成功那行 95，其余一律「—」，绝不编数
+    assert [win.table_pj.item(r, 3).text() for r in range(rows)] == [
+        "—", "—", "95", "—"]
+    center = QtCore.Qt.AlignmentFlag.AlignCenter
+    for row in range(rows):
+        for column in range(win.table_pj.columnCount()):
+            assert (win.table_pj.item(row, column).textAlignment() & center) == center
+
+
+def test_fill_pingjiao_table_recalls_scores_it_computed(
+        gui_app: Any, json_env: Any, window: Any) -> None:
+    """服务端只回「已评」不回分数：重查时要靠本地记忆把自己算过的分补上。"""
+    _server, config = json_env
+    win = window(config)
+    win._pj_scores[("高等数学（上）", "张老师")] = 95.0
+    win._fill_pj_table([
+        {"course_name": "高等数学（上）", "teacher_name": "张老师", "done": True},
+    ])
+    assert win.table_pj.item(0, 2).text() == "已评"
+    assert win.table_pj.item(0, 3).text() == "95"
 
 
 def test_pingjiao_preview_without_session_reports_and_recovers(

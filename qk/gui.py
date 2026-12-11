@@ -530,6 +530,9 @@ class MainWindow:
                 self._auto_query_cancelled = False
                 #: 当前这张验证码的 uid（服务端要求随登录回传；换图必须换 uid）
                 self._captcha_uid = ""
+                #: (课程, 教师) -> 本次运行算出的评教总分。教务系统不回传已评分数，
+                #: 只能把自己提交过的记下来，重查时才有数可显示。
+                self._pj_scores: dict[tuple[str, str], float] = {}
                 self._build_ui()
                 self._wire()
                 self._queried_once = False
@@ -913,19 +916,16 @@ class MainWindow:
                 pj_btn_row.addWidget(self.label_pj_hint, 1)
                 f_layout.addLayout(pj_btn_row)
 
-                self.table_pj = QtWidgets.QTableWidget(0, 3)
+                self.table_pj = QtWidgets.QTableWidget(0, 4)
                 self.table_pj.setObjectName("table_pj")
-                self.table_pj.setHorizontalHeaderLabels(("课程", "教师", "状态"))
+                self.table_pj.setHorizontalHeaderLabels(("课程", "教师", "状态", "得分"))
                 pj_header = self.table_pj.horizontalHeader()
-                # 课程名最长，让它吃掉剩余宽度；教师/状态给固定宽度，别被挤成一条
-                pj_header.setSectionResizeMode(
-                    0, QtWidgets.QHeaderView.ResizeMode.Stretch)
-                for _col, _width in ((1, 160), (2, 90)):
-                    pj_header.setSectionResizeMode(
-                        _col, QtWidgets.QHeaderView.ResizeMode.Fixed)
-                    self.table_pj.setColumnWidth(_col, _width)
+                # 四列全部 Stretch：窗口拉宽就一起变宽，不出现右侧留白或横向滚动条
+                pj_header.setSectionResizeMode(QtWidgets.QHeaderView.ResizeMode.Stretch)
+                pj_header.setStretchLastSection(True)
                 self.table_pj.setEditTriggers(
                     QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
+                self.table_pj.setWordWrap(False)
                 self.table_pj.setMinimumHeight(160)
                 f_layout.addWidget(self.table_pj, 1)
 
@@ -1064,7 +1064,12 @@ class MainWindow:
                 self.append_log(f"已切换到「{self.tabs_function.tabText(index)}」功能页")
 
             def _fill_pj_table(self, rows: list[dict[str, Any]]) -> None:
-                """把待评/结果清单刷进评教表格（课程 / 教师 / 状态）。"""
+                """把待评/结果清单刷进评教表格（课程 / 教师 / 状态 / 得分）。
+
+                得分只可能来自「本次运行算出来的」值：教务系统的列表页和评价详情页
+                都不回传已评分数（详情页的 ``oldscore`` 恒为 0），所以历史上已评的
+                课程只能显示「—」，不能凭空编一个分数。
+                """
                 self.table_pj.setRowCount(0)
                 for row in rows or []:
                     position = self.table_pj.rowCount()
@@ -1077,12 +1082,24 @@ class MainWindow:
                         status = f"失败（{row.get('status') or '未知'}）"
                     else:
                         status = ""
-                    values = (str(row.get("course_name") or ""),
-                              str(row.get("teacher_name") or ""),
-                              status)
+                    course = str(row.get("course_name") or "")
+                    teacher = str(row.get("teacher_name") or "")
+                    values = (course, teacher, status, self._pj_score_text(row, course, teacher))
                     for column, text in enumerate(values):
-                        self.table_pj.setItem(
-                            position, column, QtWidgets.QTableWidgetItem(text))
+                        item = QtWidgets.QTableWidgetItem(text)
+                        item.setTextAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+                        self.table_pj.setItem(position, column, item)
+
+            def _pj_score_text(self, row: dict[str, Any], course: str, teacher: str) -> str:
+                """得分列的文案：有确切分数就写数字，否则写「—」。"""
+                total = row.get("total")
+                if total is not None and ("ok" in row):
+                    try:
+                        return f"{float(total):g}"
+                    except (TypeError, ValueError):
+                        pass
+                known = self._pj_scores.get((course, teacher))
+                return f"{known:g}" if known is not None else "—"
 
             def on_pj_preview(self) -> None:
                 """查评教轮次与待评清单（只读，不发写请求）。"""
@@ -1153,6 +1170,17 @@ class MainWindow:
                 self.btn_pj_preview.setEnabled(True)
                 self.btn_pj_stop.setEnabled(False)
                 rows = [row for row in (results or []) if isinstance(row, dict)]
+                for row in rows:
+                    # 记住自己算出来的分数：下次重查时，服务端只会说「已评」，
+                    # 分数得靠这里补上（演练成功也算，分数是同一套算法）。
+                    if row.get("total") is None or row.get("ok") is False:
+                        continue
+                    key = (str(row.get("course_name") or ""),
+                           str(row.get("teacher_name") or ""))
+                    try:
+                        self._pj_scores[key] = float(row["total"])
+                    except (TypeError, ValueError):
+                        continue
                 if rows:
                     self._fill_pj_table(rows)
                 ok = sum(1 for row in rows if row.get("ok"))
