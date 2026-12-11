@@ -7,7 +7,7 @@
 青果 Kingosoft · CAS 微信扫码登录 · 命令行 + PyQt6 图形界面
 
 [![Python](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white)](https://www.python.org/)
-[![tests](https://img.shields.io/badge/tests-456%20passed-2ea44f)](qk/tests)
+[![tests](https://img.shields.io/badge/tests-449%20passed-2ea44f)](qk/tests)
 [![license](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 ![platform](https://img.shields.io/badge/platform-Windows-0078D4?logo=windows&logoColor=white)
 [![GUI](https://img.shields.io/badge/GUI-PyQt6-41CD52?logo=qt&logoColor=white)](#图形界面gui)
@@ -57,7 +57,7 @@
 | --- | --- |
 | 统一身份认证登录 | 走学校 CAS（`cas.shengda.edu.cn/lyuapServer`），自动处理 302 重定向与 ticket 校验 |
 | **微信扫码登录** | `login --wechat`：在**终端直接画出二维码**，手机扫一扫即登录；扫码一次可把会话存下来，之后 `grab --use-session` 无需再扫 |
-| 验证码两种情形 | 登录页**没有**验证码 → 自动登录；**有**验证码 → 明确报错并给出处理方式（填 `captcha_code`） |
+| 验证码 | 学校登录页用算术图片验证码：命令行会**取图存成 PNG 并提示你输入答案**，答案与图片的 `uid` 成对提交；非交互环境（管道/CI）则明确报错并给出处理方式 |
 | 候选课程查询 | 按课程名/课程号/教师筛选教学班；**容量/余量取决于学校的接口**：真实青果（Kingosoft）课程表**没有这两列**，此时表格里这两列为空、余量显示 `?`（不做任何猜测） |
 | 定时抢课 | `grab.start_at` 支持 `2026-10-13 12:00:00` 或 `12:00:00`（今天，过期顺延到明天） |
 | 失败重试与限速 | 请求间隔、指数退避重试、并发上限都可配置；容量满会按 `retry_interval` 继续重试 |
@@ -125,7 +125,8 @@ python -m qk run
 
 - 配置文件：默认自动查找工作区里的 `config.yaml` / `config.yml` / `config.toml`，也可用 `--config 路径` 指定。
 - 环境变量：前缀 `QK_`，嵌套层级用双下划线，例如 `QK_HTTP__INTERVAL=0.5`、`QK_CAS__LOGIN_URL=...`。
-- 常用扁平写法：`QK_STUDENT_ID`、`QK_PASSWORD`、`QK_CAPTCHA_CODE`。
+- 常用扁平写法：`QK_STUDENT_ID`、`QK_PASSWORD`、`QK_CAPTCHA_CODE`（验证码答案是随机的，
+  单靠环境变量无法登录——它必须和「取到那张图的 uid」成对提交，见[账号密码登录](#账号密码登录带图片验证码)）。
 - 凭据也可以放在 `.env` 文件里（`QK_STUDENT_ID=...`、`QK_PASSWORD=...`），用 `--dotenv 路径` 加载。
 
 **凭据安全**：密码只从配置文件或环境变量读取，日志与终端输出一律脱敏为 `***`（Cookie 只显示名字、
@@ -580,9 +581,11 @@ python -m qk session --clear         # 需要时可以清掉
 4. `GET https://my.shengda.edu.cn/?ticket=<ticket>` → 建立会话，实测拿到 `CASTGC` 会话 Cookie，
    会话探测通过。
 
-> **登录页表单路径在本平台不可用**：`/lyuapServer/login` 返回的是 2493 字节的 SPA 外壳，
-> 页面里没有任何 `<form>`/`<input>`，所以「提交账号密码到登录页」这条老路在这里必然失败。
-> 工具默认的 `cas.establish_strategy` 仍保留 `auto`（先 REST、失败再试表单），但真实生效的是 REST。
+> **登录页表单路径在本平台不存在**：`/lyuapServer/login` 返回的是约 2.5 KB 的 SPA 外壳，
+> 页面里没有任何 `<form>`/`<input>`（全是前端 JS 渲染），所以「提交账号密码到登录页」这条老路在这里必然失败。
+> 2026-12，代码里**已把整条表单路径删除**，配置项 `username_field` / `password_field` / `extra_fields` /
+> `captcha_field` 一并移除；`cas.establish_strategy` 只剩 `auto` / `rest` 两个取值（等价，`auto` 只是兼容旧配置）。
+> 账号密码登录统一走 `POST /lyuapServer/v1/tickets`。
 
 实测记录（2026-10-12 22:44）：`python -m qk login --wechat --save-session` →
 终端画出二维码（61 模块 / 65 列 × 31 行）→ 用户手机扫码 → 服务端「扫码成功」→
@@ -600,15 +603,15 @@ python -m qk session --clear         # 需要时可以清掉
 
 **未完全确认（重要）**
 
-> 下表里「教务选课接口路径」一行已于 2026-10-13 实测确认；其余几项（登录表单字段、验证码等）
-> 目前用不到——本校走微信扫码登录，会话由 CAS 票换取（见「微信扫码登录」），保留它们是为了
-> 兼容账号密码登录场景。
+> 下表里「教务选课接口路径」一行已于 2026-10-13 实测确认；登录表单字段一行**已作废**——
+> 2026-12 起代码里不再有表单登录路径（升达登录页是 SPA，没有表单），对应的四个配置项也已删除。
+> 验证码一项仍然有效：账号密码登录走 REST，需要算术题验证码。
 
 | 项目 | 现状 | 脚本的行为 |
 | --- | --- | --- |
-| 登录表单字段名 | 未确认 | 默认 `username` / `password`，可在 `cas.username_field` / `cas.password_field` 改；同时自动带上页面里的隐藏字段（`lt`/`execution`/`_eventId` 等） |
+| ~~登录表单字段名~~ | **已删除**（2026-12） | 原 `cas.username_field` / `password_field` / `extra_fields` / `captcha_field` 只服务于 HTML 表单登录；表单路径删除后一并移除，配置里再写这四个键会报「无法识别」 |
 | ticket 校验端点 | 未确认 | `cas.validate_url` **默认留空**，由 `cas.login_url` 推导（同主机、路径换成 `/validate`）；确认后可显式填写 |
-| 登录页是否有验证码 | 未确认 | 有则报明确错误并提示填 `credentials.captcha_code`（或 `QK_CAPTCHA_CODE`） |
+| 登录页是否有验证码 | **已实测：有**（算术题图片） | 账号密码登录时先 `GET cas.captcha_path` 取图：命令行会存成 PNG 并提示输入答案，GUI 直接显示图片；答案与取图返回的 `uid` 成对提交（`login(captcha_uid=...)`），单独设 `captcha_code` / `QK_CAPTCHA_CODE` 登录不了 |
 | 教务选课接口路径 | **已实测（2026-10-13，见下节）；青果适配器已实现并内置路径** | 本站 `jwgl.platform=kingosoft`（默认），四个 `*_path` **保持留空即正确**——青果契约已内置在 `KingosoftCourseAdapter` 里。仅当改用通用实现（`platform=auto/custom/qz`）时才需要填这四个字段；留空时通用实现报「教务接口尚未确认」，**不会猜测路径乱发请求** |
 | 教务产品线 | **已坐实：金智/青果 Kingosoft**「高校教学综合管理服务平台」（页面标题与 `KINGOSOFT` 关键字），**不是**强智系 | 早期基于「公开检索指向强智」的假设已经推翻。`KingosoftCourseAdapter` 已按金智真实契约实现（含写操作参数加密），见下节；通用实现还保留强智风格的 JSON/HTML 表格解析，供 `platform=qz` 使用 |
 
@@ -656,7 +659,7 @@ CAS 单点登录的 `service` 为 `http://jw.shengda.edu.cn:8090/caslogin`。
 | 取二维码 | `GET /lyuapServer/weChat/CreateQRcode`（**无参数**）→ **平铺** `{uuid, content}`，`content` 为 `data:image/png;base64,...`（实测 PNG 220×220 / 8bit / RGBA / 非隔行） | 解出图片后在终端绘制；`cas.wechat.qrcode_path` 可改 |
 | 轮询扫码 | `POST /lyuapServer/weChat/wx/CheckScan`，JSON `{"state": uuid}`；等待态 `{"meta":{"success":false,"statusCode":500,"message":"未检测到用户登录"}}` | 默认每 1.5 秒一次，`poll_interval` / `poll_timeout` 可调 |
 | 扫码成功后的凭据字段 | **未实测到**（来自同族平台前端代码：`data.{userName,passWord,service}`） | 字段名全部可配置（`user_name_field` 等），S3 真实扫码后回写默认值 |
-| 建立会话 | **已实测**：`POST /v1/tickets`（表单编码、小写键、`loginType=3`）拿到 `tgt`+`ticket` → 把 TGT 写成 `CASTGC` Cookie → `GET service?ticket=…` | `cas.establish_strategy: auto`（默认，先 REST 再试表单）/ `rest` / `form`；本平台表单路径不可用，真实生效的是 REST（详见下文「实测确认的建会话流程」） |
+| 建立会话 | **已实测**：`POST /v1/tickets`（表单编码、小写键、`loginType=3`）拿到 `tgt`+`ticket` → 把 TGT 写成 `CASTGC` Cookie → `GET service?ticket=…` | `cas.establish_strategy` 只接受 `auto` / `rest`（等价，`auto` 为兼容旧配置保留）；表单策略已随 HTML 表单路径一起删除（详见下文「实测确认的建会话流程」） |
 
 ## 提交选课的真实报文与现状（2026-10-14 更新）
 
@@ -832,12 +835,12 @@ python tools\verify_submit.py --course 01261231             # 真提交一次 + 
 
 ## 当前实现适配范围
 
-- **登录层** `qk/adapters/cas.py`：CAS 2.0 风格的「登录页 → 表单提交（不自动跟随重定向）→
-  解析 `Location` 里的 ticket → 校验端点 → 建立会话」；支持相对/绝对回跳地址；
-  可选 `cas.test_login_path` 用于登录后再校验一次会话是否真的有效；另有
-  `login_with_credentials()` 支持用外部凭据（扫码所得）建会话：实测生效的是
-  `POST /v1/tickets`（表单编码 + 小写 `username`/`password` + `loginType`）配合 `CASTGC` Cookie，
-  失败时按 `establish_strategy` 决定是否再试 HTML 表单（升达登录页是 SPA，表单路径无效）。
+- **登录层** `qk/adapters/cas.py`：**只有一条建会话路径** —— `POST /lyuapServer/v1/tickets`
+  （表单编码 + 小写 `username`/`password` + `loginType`）→ `tgt`/`ticket` → 把 TGT 写成 `CASTGC`
+  Cookie → `GET service?ticket=…`。三种登录取入不同、出口相同：微信扫码（`loginType="3"` +
+  扫码所得明文密码）、账号密码（`loginType=""` + RSA 加密密码 + 算术题验证码的 `id`/`code`）、
+  外部凭据（同扫码那套）。「取登录页 → 解析 form → 提交」的通用 CAS 流程**已于 2026-12 整段删除**
+  （升达登录页是 SPA，服务端 HTML 里一个 `<input>` 都没有）。
 - **扫码层** `qk/adapters/wechat.py`：取码 → 轮询 → 拿凭据；`qk/adapters/qr_render.py`
   **纯标准库**解码服务端 PNG 并在终端绘制（按终端编码能力自动选半块/实心块/ASCII 三档）。
 - **选课层** `qk/adapters/jwgl.py`：`GET 课程列表` / `POST 选课` / `POST 退课` 已按青果契约实测；
@@ -875,11 +878,11 @@ python -m qk.mockserver --port 8899
 
 # 可选：带异常分支的实例
 python -m qk.mockserver --port 8898 --expire-on-select   # 第一次选课时会话失效
-python -m qk.mockserver --port 8897 --captcha-required --captcha-code 8888  # 登录页要验证码
+python -m qk.mockserver --port 8897 --captcha-required --kaptcha-answer 8888  # 登录要验证码，答案固定 8888
 python -m qk.mockserver --port 8896 --login-type-is-wechat 0                # 学校未启用微信扫码
 python -m qk.mockserver --port 8895 --qr-expire-rounds 1                    # 二维码立即过期
 python -m qk.mockserver --port 8894 --qr-never-success                      # 一直等待（验证超时）
-python -m qk.mockserver --port 8893 --no-rest-tickets                       # 禁用 REST，验证回退 HTML 表单
+python -m qk.mockserver --port 8893 --no-rest-tickets                       # 让 /v1/tickets 失败，验证报错文案
 
 # 2. 把 config.yaml 的 jwgl.base_url / cas.* 指向 http://127.0.0.1:8899/
 #    （接口路径示例见 qk/tests/conftest.py 的 MOCK_PATHS）
@@ -899,9 +902,9 @@ python -X utf8 -m pytest qk/tests/ -q
 ```
 
 - 已验证环境：**Python 3.12.7 + pytest 8.3.4 + requests 2.34.2 + PyYAML 6.0.3**
-- 当前结果：`459 passed`（全离线，不访问任何真实主机；`test_mock_tests_never_touch_real_hosts`
-  会断言 mock 用例中不出现 `shengda.edu.cn`）。按文件分布（合计 459）：
-  - `qk/tests/test_adapters.py`（97）：CAS 与教务适配、响应解析、写参数金标准回归
+- 当前结果：`449 passed`（全离线，不访问任何真实主机；`test_mock_tests_never_touch_real_hosts`
+  会断言 mock 用例中不出现 `shengda.edu.cn`）。按文件分布（合计 449）：
+  - `qk/tests/test_adapters.py`（86）：CAS 与教务适配、响应解析、写参数金标准回归
   - `qk/tests/test_config.py`（65）：配置加载、校验、脱敏
   - `qk/tests/test_grabber.py`（54）：抢课编排（找课 → 判重 → 提交 → 重试）
   - `qk/tests/test_qr_render.py`（54）：二维码 PNG 解码、模块采样、三档终端渲染（含真实二维码回归夹具）
@@ -914,13 +917,15 @@ python -X utf8 -m pytest qk/tests/ -q
   - `qk/tests/test_net.py`（19）：限速、退避重试、会话复用
   - `qk/tests/test_e2e.py`（13）：自己起 mock、自己写配置并直接调用 `main()`，
     覆盖登录 → 查询 → 定时抢课 → 抢中确认 → 重复选课自动跳过 → 退课，以及容量满、退课失败、
-    会话过期重登、验证码三态、dry-run 不触网、接口路径未确认与缺凭据退出码
+    会话过期重登、验证码（非交互报错 / 交互式取图登录 / 答案错）、dry-run 不触网、
+    接口路径未确认与缺凭据退出码
   - `qk/tests/test_e2e_wechat.py`（13）：独立端到端复验，跑通「取码 → 终端渲染 → 轮询 → 建会话 →
     落盘 → 复用抢中」并覆盖未启用/过期/超时/不可达/缓存过期/无缓存，
     另含两条独立脱敏断言（终端输出无 Cookie 值、缓存脱敏视图无 Cookie 值）
   - `qk/tests/test_wechat_cli.py`（12）：**mock 真跑命令行**——扫码成功、会话缓存与复用、四类扫码失败
-  - `qk/tests/test_cas_password_login.py`（12）：账号密码登录 + 图片验证码（含失败后自动换图）、
-    失败原因码映射（`NOUSER`/`PASSERROR` 及其「已错 n 次」与锁定文案）
+  - `qk/tests/test_cas_password_login.py`（13）：账号密码登录 + 图片验证码（uid 与答案成对、
+    答案只能用一次、失败后自动换图）、失败原因码映射（`NOUSER`/`PASSERROR` 及其「已错 n 次」
+    与锁定文案）、`--kaptcha-answer` 能把答案钉死（人工自测靠它）
   - `qk/tests/test_cas_rsa.py`（7）：登录页 RSA 密码加密，用浏览器真实密文做逐字符比对
 - 依赖版本锁定在 `requirements.txt`（运行）与 `requirements-dev.txt`（测试）
 
@@ -942,28 +947,32 @@ python -X utf8 -m pytest qk/tests/ -q
 | 扫码登录成功 | 默认 mock + `login --wechat --save-session` | 终端出现二维码 → 轮询 → 「登录结果：成功」+ 学号 + Cookie 名 |
 | 扫码后复用会话 | 接上一步 `grab --use-session` | 「已复用缓存会话」后 `SUCCESS`，全程不再扫码 |
 | 未启用扫码 / 二维码过期 / 等待超时 / 接口不可达 | 分别用 `--login-type-is-wechat 0`、`--qr-expire-rounds 1`、`--qr-never-success`、指向空端口 | 均为退出码 3，且提示里都含「可改用账号密码登录」 |
-| 验证码缺失/错误 | 用 8897 实例，不设或设错 `QK_CAPTCHA_CODE` | 明确中文提示 + 退出码 3 |
-| 验证码正确 | 8897 实例 + `QK_CAPTCHA_CODE=8888` | 登录成功 |
+| 验证码缺失 / 答案错 | 用 8897 实例（**加 `--captcha-required --kaptcha-answer 8888`**），提示时直接回车、或故意输 `0000` | 明确中文提示 + 退出码 3 |
+| 验证码正确 | 同上实例，提示时输 `8888` | `python -m qk login` 会先把图存成 PNG 并打印路径，输对答案即登录成功 |
 
 ## 校园网下首次联调步骤
 
 > 请**逐条**执行，每步确认无误后再进行下一步。所有输出都可以直接发回来定位问题。
 
 1. **确认网络**：连上校园网或校内 VPN，浏览器能打开 <https://my.shengda.edu.cn/>。
-2. **抓登录页**：在浏览器按 F12 → Network，登录一次，把 `GET …/lyuapServer/login` 的
-   **Request URL**、**表单字段名**、以及回跳后出现的 URL（是否带 `ticket=`）记下来。
-   若登录页有验证码，记下验证码字段名。
+2. **抓登录请求**：在浏览器按 F12 → Network，登录一次，把
+   `POST …/lyuapServer/v1/tickets` 的 **Request URL**、**表单字段名**、以及回跳后出现的
+   URL（是否带 `ticket=`）记下来。可以顺手确认它返回的是 `tgt` 还是错误码。
+   （**不要**去抓 `/lyuapServer/login` 的 `<form>`：那是 SPA 外壳，服务端 HTML 里没有任何 input；
+   抓包时用「Network → XHR/Fetch」而不是文档请求。）
 3. **核对并填写 `config.yaml`**：
    - `cas.login_url` / `cas.service` / `cas.logout_url`：按第 2 步实际地址填；
-   - `cas.username_field` / `cas.password_field`：按真实字段名填（默认 `username`/`password`）；
    - `cas.validate_url`：若第 2 步看到 ticket 是提交到某个 `validate`/`serviceValidate` 地址校验的，填它；否则留空。
+   - 账号密码字段名不用配（前端固定提交小写的 `username` / `password`，代码里写死）。
 4. **只测登录**：
 
    ```powershell
    python -m qk login
    ```
 
-   成功时会打印学号与**会话 Cookie 的名字**（不含值）。需要验证码时按提示填 `QK_CAPTCHA_CODE` 后重试。
+   成功时会打印学号与**会话 Cookie 的名字**（不含值）。学校登录页带算术验证码，
+   命令会先把图存成 `%TEMP%\qk-captcha.png`、打印路径，再等你输入答案；打开那张图照着填即可
+   （答案和这张图的 `uid` 成对提交，所以没法用环境变量预先填好）。
 5. **确认选课接口路径**：在浏览器里进入选课页面，按 F12 → Network，分别做「查询可选课程」「选课」「退课」
    「查看已选」四个动作，把对应的请求路径（含查询串参数名）填进 `jwgl.course_list_path` / `select_path` /
    `drop_path` / `selected_list_path`。**仅在使用通用实现时（`platform=auto/custom/qz`）才需要这样做**；
@@ -991,8 +1000,8 @@ python -X utf8 -m pytest qk/tests/ -q
 | `配置错误：配置文件不存在` | 用 `--config` 指定路径，或把 `config.example.yaml` 复制成 `config.yaml` |
 | `配置错误：缺少密码` | 设置环境变量 `QK_PASSWORD`，或在配置文件的 `credentials.password` 填写 |
 | `网络错误：…` | 教务系统一般只允许校园网/校内 VPN 访问，先确认网络环境 |
-| `执行失败：登录页需要验证码…` | 按提示把验证码填进 `credentials.captcha_code` 或 `QK_CAPTCHA_CODE` |
-| `执行失败：登录未通过：提交后仍停留在需要验证码的登录页…` | 验证码错误或已过期，重新获取后重试 |
+| `…本平台登录需要图片验证码…` | 直接跑 `python -m qk login`（会存图并提示输入），或在 GUI 的「账号密码登录」页签里取图 |
+| `执行失败：登录被拒绝：服务端返回 CODEFALSE（验证码错误）` | 图看错了或答案输错了；重新跑一次换张图 |
 | `执行失败：登录被拒绝：账号或密码不正确` | 核对学号/密码（密码优先取 `QK_PASSWORD`） |
 | `教务接口尚未确认：… 需要配置 jwgl.xxx_path` | 仅出现在通用实现（`platform=auto/custom/qz`）：按 [校园网下首次联调步骤](#校园网下首次联调步骤) 第 5 步抓取真实路径后填入。**青果平台（`platform=kingosoft`，本校默认）无需填**：路径已内置 |
 | `执行失败：会话反复失效…` | 会话被服务器提前作废，检查是否有别处登录挤掉会话，或调大 `http.interval` 降低请求频率 |
@@ -1012,7 +1021,7 @@ qk/
   net.py           会话封装（超时、限速、指数退避重试、并发上限、Cookie）
   adapters/
     base.py        登录层与选课层的抽象接口 + 异常类型
-    cas.py         CAS 统一身份认证实现（含用外部凭据建会话的 REST / 表单两种策略）
+    cas.py         CAS 统一身份认证实现（/v1/tickets 一条建会话路径：扫码、账号密码+验证码、外部凭据）
     wechat.py      微信扫码登录（取码 → 轮询 → 拿凭据）
     qr_render.py   纯标准库：解码服务端二维码 PNG 并在终端绘制（三档降级）
     jwgl.py        教务选课接口实现

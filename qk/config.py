@@ -65,15 +65,11 @@ class CasConfig:
     #: ``/validate``），这样把 login_url 指向其它地址（例如本地 mock）时不会
     #: 误打真实主机。真实端点未确认前不要写死。
     validate_url: str = ""
-    username_field: str = "username"
-    password_field: str = "password"
-    extra_fields: dict[str, str] = field(default_factory=dict)
     #: 登录成功后判定用关键字（如“选课”“退出”），留空则不校验
     success_keywords: list[str] = field(default_factory=list)
     #: 登录后用于确认会话有效的页面路径（相对教务基址），留空则跳过校验
     test_login_path: str = ""
-    #: 需要验证码时的提示与本地识别开关
-    captcha_field: str = "captcha"
+    #: 需要验证码时的提示文案（命令行取图后打印给用户看）
     captcha_hint: str = ""
     #: 图片验证码端点（账号密码登录用）。2026-10-15 抓包确认：
     #: ``GET {cas}/lyuapServer/kaptcha?_t=<毫秒时间戳>&uid=``
@@ -308,8 +304,10 @@ class AppConfig:
             raise ConfigError("cas.service 必须是 http(s) 地址")
         if self.cas.login_mode not in ("password", "wechat"):
             raise ConfigError("cas.login_mode 只能是 password 或 wechat")
-        if self.cas.establish_strategy not in ("auto", "rest", "form"):
-            raise ConfigError("cas.establish_strategy 只能是 auto / rest / form")
+        if self.cas.establish_strategy not in ("auto", "rest"):
+            raise ConfigError(
+                "cas.establish_strategy 只能是 auto / rest（HTML 表单路径已在 2026-12 删除）"
+            )
         if self.cas.wechat.poll_interval <= 0:
             raise ConfigError("cas.wechat.poll_interval 必须大于 0")
         if self.cas.wechat.poll_timeout <= 0:

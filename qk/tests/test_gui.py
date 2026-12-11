@@ -1113,6 +1113,8 @@ def test_password_login_failure_refreshes_captcha(
     """验证码填错时自动换一张 —— 失败后旧 uid 已被消费，不换就永远登不上。"""
     server, config = json_env
     win = window(config)
+    # 账号密码登录带验证码：mock 只有开了 captcha_required 才会校验 uid/code
+    server.config.captcha_required = True
     server.state.kaptcha_expected = "24"
     win.tabs_login.setCurrentIndex(1)
     assert pump(gui_app, lambda: bool(win._captcha_uid), timeout=15)

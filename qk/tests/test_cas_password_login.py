@@ -19,6 +19,7 @@ import pytest
 from qk.adapters.base import AuthError
 from qk.adapters.cas import CasLoginAdapter
 from qk.adapters.cas_rsa import encrypt_password
+from qk.mockserver import MockConfig
 from qk.net import QkSession
 
 
@@ -88,6 +89,26 @@ def test_password_login_success_with_correct_captcha(mock_server, config_factory
     assert info.ok is True
 
 
+def test_mock_can_pin_the_captcha_answer(make_mock_server, config_factory) -> None:
+    """``--kaptcha-answer`` 对应的配置项要真的生效。
+
+    人工自测时没法知道随机算式答案（mock 的图是固定 PNG），所以必须能把答案钉死；
+    这个开关一旦失效，README 里「8897 + 输 8888」那套手动步骤就全废。
+    """
+    server = make_mock_server(
+        MockConfig.default(captcha_required=True, kaptcha_answer="2468"))
+    try:
+        assert server.state.kaptcha_expected == "2468"
+        config = config_factory(server.base_url)
+        adapter = _adapter(config)
+        uid, _ = adapter.fetch_captcha()
+        info = adapter.login_with_password(
+            server.config.student_id, server.config.password, "2468", captcha_uid=uid)
+        assert info.ok is True
+    finally:
+        server.stop()
+
+
 def test_password_login_sends_rsa_ciphertext_and_empty_login_type(
     mock_server, config_factory, monkeypatch
 ) -> None:
@@ -127,6 +148,8 @@ def test_wrong_captcha_reports_codefalse(mock_server, config_factory) -> None:
     """验证码填错 → CODEFALSE，且提示里要告诉用户怎么恢复。"""
     config = config_factory(mock_server.base_url)
     adapter = _adapter(config)
+    # 升达的账号密码登录是带验证码的（SPA 表单里就有验证码框），mock 也按需开启校验
+    mock_server.config.captcha_required = True
     mock_server.state.kaptcha_expected = "24"
     uid, _ = adapter.fetch_captcha()
 
@@ -142,6 +165,7 @@ def test_missing_captcha_uid_reports_codefalse(mock_server, config_factory) -> N
     """不带 uid（或 uid 已作废）也归为验证码错误。"""
     config = config_factory(mock_server.base_url)
     adapter = _adapter(config)
+    mock_server.config.captcha_required = True
     with pytest.raises(AuthError) as excinfo:
         adapter.login_with_password(
             mock_server.config.student_id, mock_server.config.password, "24", captcha_uid="")
@@ -204,6 +228,7 @@ def test_captcha_answer_is_single_use(mock_server, config_factory) -> None:
     """同一个 uid 用过即作废：换图后旧 uid 不能再用（防重放）。"""
     config = config_factory(mock_server.base_url)
     adapter = _adapter(config)
+    mock_server.config.captcha_required = True
     mock_server.state.kaptcha_expected = "24"
     uid, _ = adapter.fetch_captcha()
 

@@ -294,28 +294,40 @@ def test_e2e_session_expiry_triggers_relogin(e2e: E2E, capsys):
 
 
 def test_e2e_captcha_missing_then_provided(capsys, monkeypatch):
-    """验证码：缺失 → 明确报错退出码 3；提供正确验证码 → 登录成功。"""
+    """验证码：非交互环境明确报错退出码 3；交互式取图填答案 → 登录成功。"""
     server = start_mock_server(
-        MockConfig.default(
-            student_id=STUDENT_ID, password=PASSWORD, captcha_required=True, captcha_code="8888"
-        )
+        MockConfig.default(student_id=STUDENT_ID, password=PASSWORD, captcha_required=True)
     )
+    # mock 的答案由 state 决定（配置里的 captcha_code 是旧表单路径用的）
+    server.state.kaptcha_expected = "8888"
     directory = Path(tempfile.mkdtemp(prefix="qk-e2e-captcha-"))
     env = E2E(server=server, directory=directory, base_url=server.base_url)
     config = env.write_config("captcha", [{"course_name": "大学体育Ⅲ"}])
     try:
+        # 1) 非交互（pytest 里 stdin 不是 tty）：不猜验证码，直接给出可操作提示
         monkeypatch.delenv("QK_CAPTCHA_CODE", raising=False)
         assert main(["login", "--config", config]) == 3
         err = capsys.readouterr().err
         assert "验证码" in err
         assert "captcha_code" in err
 
-        monkeypatch.setenv("QK_CAPTCHA_CODE", "8888")
+        # 2) 交互式：CLI 取图 → 问答案 → 带 uid 提交
+        asked: list[str] = []
+
+        def fake_input(prompt: str = "") -> str:
+            asked.append(prompt)
+            return "8888"
+
+        monkeypatch.setattr("builtins.input", fake_input)
+        monkeypatch.setattr("sys.stdin.isatty", lambda: True)
         assert main(["login", "--config", config]) == 0
         out = capsys.readouterr().out
         assert "登录结果：成功" in out
+        assert "验证码图片已保存" in out
+        assert asked, "应该向用户询问过验证码"
 
-        monkeypatch.setenv("QK_CAPTCHA_CODE", "0000")
+        # 3) 答案填错：仍然退出码 3，并说清是验证码的问题
+        monkeypatch.setattr("builtins.input", lambda prompt="": "0000")
         assert main(["login", "--config", config]) == 3
         err = capsys.readouterr().err
         assert "验证码错误或已过期" in err

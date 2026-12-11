@@ -16,11 +16,12 @@ import argparse
 import json
 import shutil
 import sys
+import tempfile
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Sequence
 
-from .adapters.base import PlatformUnsupportedError
+from .adapters.base import CaptchaRequiredError, PlatformUnsupportedError
 from .adapters.cas import CasLoginAdapter
 from .adapters.jwgl import build_course_adapter
 from .adapters.qr_render import MODE_AUTO, QRImageError, RenderResult, render_png
@@ -259,6 +260,33 @@ def login_wechat(args: argparse.Namespace, config: AppConfig) -> int:
 # --------------------------------------------------------------------------
 
 
+def _login_with_captcha(adapter: CasLoginAdapter, config: AppConfig,
+                        need: CaptchaRequiredError) -> SessionInfo:
+    """账号密码登录需要验证码时：取一张图落地成 PNG，再交互式问答案。
+
+    ``uid`` 必须与答案成对提交（服务端靠它把「这张图」和「用户填的答案」对上），
+    所以只能**先取图、再问、再登录**，不能复用配置文件里的 ``captcha_code``。
+
+    非交互环境（管道、CI）拿不到输入时，把原始错误抛回去，保持退出码语义不变。
+    """
+    if not sys.stdin.isatty():
+        raise need
+    uid, png = adapter.fetch_captcha()
+    path = Path(tempfile.gettempdir()) / "qk-captcha.png"
+    path.write_bytes(png)
+    print(f"验证码图片已保存：{path}")
+    print("打开它，把图片上的答案填进来（留空或直接回车表示放弃）。")
+    try:
+        answer = input("验证码：").strip()
+    except EOFError:
+        raise need from None
+    if not answer:
+        raise need
+    config.creds.captcha_code = answer
+    print("已收到答案，正在登录…")
+    return adapter.login(captcha_uid=uid)
+
+
 def cmd_login(args: argparse.Namespace, config: AppConfig) -> int:
     """登录：默认账号密码；``--wechat`` 或 ``cas.login_mode=wechat`` 时走微信扫码。"""
     dry_run = bool(getattr(args, "dry_run", False))
@@ -272,7 +300,10 @@ def cmd_login(args: argparse.Namespace, config: AppConfig) -> int:
 
     session = _build_session(config)
     adapter = CasLoginAdapter(config, session)
-    info = adapter.login()
+    try:
+        info = adapter.login()
+    except CaptchaRequiredError as need:
+        info = _login_with_captcha(adapter, config, need)
     if wants_json(args):
         emit_json(info.redacted())
     else:

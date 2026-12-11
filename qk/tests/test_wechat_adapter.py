@@ -511,46 +511,48 @@ def test_login_raises_when_refresh_exhausted():
         WeChatQrLoginAdapter(config, session).login(on_qrcode=lambda _c: None)
 
 
-def test_login_falls_back_to_html_form_when_rest_fails():
+def test_login_rest_failure_is_reported_without_html_fallback():
+    """REST 建会话失败时直接报错，不再偷偷回退「GET 登录页 → 提交表单」。
+
+    升达登录页是 SPA（服务端 HTML 里一个 input 都没有），表单路径 2026-12 已整段删除；
+    静默回退只会把用户引向一条必然失败的路，所以这里要断言**没有**发生回退。
+    """
     results = [
         json_result(login_type_payload("1")),
         json_result(qrcode_payload("uuid-f")),
         json_result(success_payload("20230001", "scanned-pass")),
         # REST 第一步失败（例如该端点不存在）
         HttpResult(url=f"{CAS_BASE}/lyuapServer/v1/tickets", status=404, text="not found"),
-        # 回退：HTML 表单流程
-        HttpResult(url=CAS_LOGIN, status=200, text=LOGIN_PAGE_HTML),
-        HttpResult(url=CAS_LOGIN, status=302, text="", headers={"Location": f"{PORTAL}?ticket=ST-form"}),
-        HttpResult(url=f"{CAS_BASE}/lyuapServer/validate?ticket=ST-form&service={PORTAL}",
-                   status=200, text="<html>欢迎</html>"),
     ]
     session, transport = make_session(results, cookies={"JSESSIONID": "sess-form"})
-    info = WeChatQrLoginAdapter(make_config(), session).login()
+    with pytest.raises(AdapterError) as excinfo:
+        WeChatQrLoginAdapter(make_config(), session).login()
 
-    assert info.ok is True
-    assert "已回退 HTML 表单" in info.message
-    # 回退时用的是扫码得到的凭据
-    posted = [call for call in transport.calls if call["method"] == "POST" and call.get("data")]
-    assert any(call["data"].get("username") == "20230001" for call in posted)
-    assert any(call["data"].get("password") == "scanned-pass" for call in posted)
+    message = str(excinfo.value)
+    assert "REST" in message and "v1/tickets" in message
+    # 关键：没有任何请求打到登录页（不再有表单回退）
+    assert not any(call["url"].rstrip("/").endswith("/lyuapServer/login") for call in transport.calls), (
+        f"不该再走 HTML 表单回退：{[c['url'] for c in transport.calls]}"
+    )
 
 
-def test_login_reports_both_strategies_when_both_fail():
+def test_login_reports_the_rest_failure_when_it_fails():
+    """REST 建会话报错时，消息要带定位信息（状态码 + 端点），不能只说「失败了」。"""
     results = [
         json_result(login_type_payload("1")),
         json_result(qrcode_payload("uuid-b")),
         json_result(success_payload()),
         HttpResult(url=f"{CAS_BASE}/lyuapServer/v1/tickets", status=500, text="boom"),
-        HttpResult(url=CAS_LOGIN, status=500, text="登录页也挂了"),
     ]
     session, _ = make_session(results)
     with pytest.raises(AdapterError) as excinfo:
         WeChatQrLoginAdapter(make_config(), session).login()
     message = str(excinfo.value)
-    assert "两种建会话方式都没成功" in message
-    assert "REST" in message and "HTML 表单" in message
-    assert "SPA" in message  # 说明表单路径在本平台不可能成功，不再把用户引向死路
-    assert "密码登录" in message
+    assert "REST" in message
+    assert "500" in message
+    assert "v1/tickets" in message
+    # 旧的「两种建会话方式都没成功」说法已经不存在了
+    assert "HTML 表单" not in message
 
 
 def test_login_with_credentials_strategy_rest_only():

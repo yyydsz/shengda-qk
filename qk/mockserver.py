@@ -91,8 +91,10 @@ class MockConfig:
     expire_on_first_select: bool = False
     #: 登录页是否要求验证码
     captcha_required: bool = False
-    #: 正确的验证码；None 表示任意 4 位数字均可
+    #: 正确的验证码；None 表示任意 4 位数字均可（只对已删除的登录页表单路径有意义）
     captcha_code: str | None = None
+    #: REST 登录要校验的验证码答案；None 表示随机生成（人工自测时可固定成好输入的答案）
+    kaptcha_answer: str | None = None
     courses: list[MockCourse] = field(default_factory=list)
     #: 已选列表（教学班号）
     selected: list[str] = field(default_factory=list)
@@ -213,7 +215,7 @@ class MockState:
         #: 一起提交 —— 服务端靠 uid 找到这张图对应的答案。
         self.kaptcha_answers: dict[str, str] = {}
         #: 当前该填的验证码答案（mock 可指定；None 表示随机一道两位数以内的算式）
-        self.kaptcha_expected: str | None = None
+        self.kaptcha_expected: str | None = config.kaptcha_answer
         #: 账号密码登录连续输错的次数（真实系统用 ``PASSERROR`` 的 ``data`` 回传进度）
         self.password_attempts: int = 0
         # 青果 Kingosoft：菜单上下文（真实系统里缺它就会报「无效访问请求」）
@@ -1094,12 +1096,15 @@ class MockHandler(BaseHTTPRequestHandler):
 
         # ---- 账号密码登录：先验验证码，再验账号，最后验密码 ----
         if login_type == "":
-            uid = (body.get("id") or "").strip()
-            answer = (body.get("code") or "").strip()
-            with self.state.lock:
-                want = self.state.kaptcha_answers.pop(uid, None) if uid else None
-            if want is None or answer != want:
-                return reject("CODEFALSE")
+            # 真实系统只有「开启验证码」时才校验 id/code（前端按 isVerifyCode 决定是否
+            # 渲染验证码输入框），所以这里也由 captcha_required 控制。
+            if config.captcha_required:
+                uid = (body.get("id") or "").strip()
+                answer = (body.get("code") or "").strip()
+                with self.state.lock:
+                    want = self.state.kaptcha_answers.pop(uid, None) if uid else None
+                if want is None or answer != want:
+                    return reject("CODEFALSE")
             if user != config.student_id:
                 return reject("NOUSER")
             # 密码是 RSA 密文，服务端没有私钥也没关系：加密是**确定性**的，
@@ -1400,6 +1405,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--session-ttl", type=int, default=0, help="会话在多少次请求后失效（0=不失效）")
     parser.add_argument("--captcha-required", action="store_true", help="登录页要求验证码")
     parser.add_argument("--captcha-code", default=None, help="正确的验证码；缺省表示任意 4 位数字")
+    parser.add_argument("--kaptcha-answer", default=None,
+                        help="REST 登录要校验的验证码答案（人工自测时填一个好输入的，"
+                             "如 8888；缺省为随机算式答案，只有用例知道）")
     parser.add_argument("--expire-on-select", action="store_true",
                         help="第一次提交选课时让会话失效，用于演示“会话过期→自动重登”")
     parser.add_argument("--login-type-is-wechat", default="1", choices=("0", "1"),
@@ -1413,7 +1421,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--qr-modules", type=int, default=21, help="mock 二维码的模块数")
     parser.add_argument("--qr-module-px", type=int, default=4, help="mock 二维码每模块像素边长")
     parser.add_argument("--no-rest-tickets", action="store_true",
-                        help="禁用 CAS REST 两步建会话（用于验证回退 HTML 表单）")
+                        help="让 CAS 的 /v1/tickets 建会话失败（用于验证 REST 失败时的报错文案）")
     parser.add_argument("--quiet", action="store_true", help="不打印每个请求")
     return parser
 
@@ -1426,6 +1434,7 @@ def main(argv: list[str] | None = None) -> int:
         session_ttl=args.session_ttl,
         captcha_required=args.captcha_required,
         captcha_code=args.captcha_code,
+        kaptcha_answer=args.kaptcha_answer,
         expire_on_first_select=args.expire_on_select,
         login_type_is_wechat=args.login_type_is_wechat,
         qr_wait_rounds=args.qr_wait_rounds,
@@ -1438,6 +1447,8 @@ def main(argv: list[str] | None = None) -> int:
     server = MockServer((args.host, args.port), config, quiet=args.quiet)
     print(f"mock 教务服务已启动：{server.base_url}")
     print(f"  账号 {config.student_id} / 密码 {config.password}")
+    if config.kaptcha_answer:
+        print(f"  验证码答案固定为 {config.kaptcha_answer}（--kaptcha-answer）")
     print("  端点：/lyuapServer/login、/jwglxt/xsxk/xkList、/jwglxt/xsxk/xkSelect、"
           "/jwglxt/xsxk/xkDrop、/jwglxt/xsxk/selectedList")
     print("  Ctrl+C 退出")

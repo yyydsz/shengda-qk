@@ -12,9 +12,6 @@ import pytest
 from qk.adapters.base import CaptchaRequiredError, PlatformUnsupportedError
 from qk.adapters.cas import (
     CasLoginAdapter,
-    detect_captcha,
-    extract_form_action,
-    extract_form_fields,
     extract_ticket,
     looks_authenticated,
     looks_like_auth_failure,
@@ -59,45 +56,6 @@ from .conftest import MOCK_PASSWORD, MOCK_STUDENT_ID, make_course
 # ==========================================================================
 
 
-def test_extract_form_fields_name_before_value():
-    html = '<input type="hidden" name="lt" value="LT-123"><input name="execution" value="e1s1">'
-    assert extract_form_fields(html) == {"lt": "LT-123", "execution": "e1s1"}
-
-
-def test_extract_form_fields_value_before_name():
-    html = "<input value='LT-9' name='lt'><input value=\"e2s2\" name=\"execution\">"
-    assert extract_form_fields(html) == {"lt": "LT-9", "execution": "e2s2"}
-
-
-def test_extract_form_fields_unescapes_entities():
-    html = '<input name="service" value="https://x/?a=1&amp;b=2">'
-    assert extract_form_fields(html)["service"] == "https://x/?a=1&b=2"
-
-
-def test_extract_form_fields_empty_html():
-    assert extract_form_fields("") == {}
-
-
-def test_extract_form_action():
-    assert extract_form_action('<form action="/lyuapServer/login" method="post">') == "/lyuapServer/login"
-    assert extract_form_action("<html></html>", default="/fallback") == "/fallback"
-
-
-@pytest.mark.parametrize(
-    "html, expected",
-    [
-        ('<input name="captcha" type="text">', True),
-        ('<img id="captchaImg" src="/x">', True),
-        ("<div>请输入验证码</div>", True),
-        ('<input name="authcode">', False),
-        ("<div>请输入用户名和密码</div>", False),
-        ("", False),
-    ],
-)
-def test_detect_captcha(html, expected):
-    assert detect_captcha(html) is expected
-
-
 @pytest.mark.parametrize(
     "text, expected",
     [
@@ -124,7 +82,7 @@ def test_looks_authenticated_and_failure():
 
 
 def test_login_success_and_request_sequence(mock_app):
-    """登录请求序列：取登录页 → 提交表单（不跟随重定向）→ 校验 ticket → 回跳 service。"""
+    """登录请求序列：提交 /v1/tickets → 带 ticket 回跳 service → 会话探测。"""
     config, server = mock_app
     session = QkSession.from_config(config)
     calls: list[tuple[str, str]] = []
@@ -151,15 +109,14 @@ def test_login_success_and_request_sequence(mock_app):
 
     assert info.ok is True
     assert info.student_id == MOCK_STUDENT_ID
-    assert [method for method, _ in calls] == ["GET", "POST", "GET", "GET"]
-    assert calls[0][1].startswith(f"{server.base_url}lyuapServer/login")
-    assert "service=" in calls[0][1]
-    assert calls[1][1].endswith("/lyuapServer/login")
-    # 第三步是 ticket 校验，第四步才是带 ticket 回跳 service（从 302 的 Location 观察）
-    assert "/lyuapServer/validate" in calls[2][1] and "ticket=" in calls[2][1]
-    assert any("ticket=" in location for location in locations)
-    # 服务端确实收到了账号密码
-    assert (MOCK_STUDENT_ID, MOCK_PASSWORD) in server.state.credentials
+    # 第一步必须是 REST 建会话（旧的「先 GET 登录页解析 form」路径 2026-12 已删除）
+    assert [method for method, _ in calls] == ["POST", "GET", "GET"]
+    assert calls[0][1].endswith("/lyuapServer/v1/tickets")
+    # 第二步是带 ticket 回跳 service，第三步是会话探测（打 jwgl.index_path）
+    assert calls[1][1].startswith(server.base_url) and "ticket=ST-" in calls[1][1]
+    assert calls[2][1].startswith(server.base_url)
+    # 服务端确实为这个学号发过 TGT（REST 建立会话的凭据）
+    assert MOCK_STUDENT_ID in server.state.tgt_users.values()
     assert "JSESSIONID" in session.cookies()
 
 
@@ -207,7 +164,7 @@ def test_validate_url_is_derived_from_login_url(mock_app):
 
 
 def test_login_captcha_required_without_code(make_mock_server, config_factory):
-    """登录页有验证码且未提供验证码 → 明确报错并给出处理方式。"""
+    """需要验证码却没给 → 服务端回 CODEFALSE，翻译成可操作的验证码提示。"""
     server = make_mock_server(MockConfig.default(captcha_required=True))
     config = config_factory(server.base_url)
     adapter = CasLoginAdapter(config, QkSession.from_config(config))
@@ -216,12 +173,14 @@ def test_login_captcha_required_without_code(make_mock_server, config_factory):
     message = str(excinfo.value)
     assert "验证码" in message
     assert "captcha_code" in message
-    assert excinfo.value.captcha_url.endswith("/lyuapServer/captcha")
+    assert excinfo.value.captcha_url.endswith("/lyuapServer/kaptcha")
 
 
 def test_login_captcha_required_with_code(make_mock_server, config_factory):
-    """提供正确验证码时可以正常登录（凭据与验证码都从环境变量注入）。"""
-    server = make_mock_server(MockConfig.default(captcha_required=True, captcha_code="8888"))
+    """先取图拿 uid、再带上答案，可以正常登录（uid 必须与答案成对）。"""
+    server = make_mock_server(MockConfig.default(captcha_required=True))
+    # mock 的验证码答案由 state.kaptcha_expected 决定（配置里的 captcha_code 是旧表单路径用的）
+    server.state.kaptcha_expected = "8888"
     config = config_factory(
         server.base_url,
         credentials=False,
@@ -231,7 +190,10 @@ def test_login_captcha_required_with_code(make_mock_server, config_factory):
             "QK_CAPTCHA_CODE": "8888",
         },
     )
-    info = CasLoginAdapter(config, QkSession.from_config(config)).login()
+    adapter = CasLoginAdapter(config, QkSession.from_config(config))
+    uid, png = adapter.fetch_captcha()
+    assert uid and png
+    info = adapter.login(captcha_uid=uid)
     assert info.ok is True
 
 
@@ -252,7 +214,9 @@ def test_login_wrong_password_raises_auth_error(make_mock_server, config_factory
     adapter = CasLoginAdapter(config, QkSession.from_config(config))
     with pytest.raises(Exception) as excinfo:  # AuthError（避免与库异常混淆）
         adapter.login()
-    assert "账号或密码不正确" in str(excinfo.value)
+    # 真实系统回 PASSERROR + 「阈值,已错次数」，文案要把「还能错几次」说清楚
+    assert "密码错误" in str(excinfo.value)
+    assert "已连续错误 1 次" in str(excinfo.value)
 
 
 def test_session_alive_and_logout(mock_app):

@@ -33,14 +33,9 @@ cas:
   # 登录成功后要跳回的地址
   service: "https://my.shengda.edu.cn/"
   logout_url: "https://cas.shengda.edu.cn/lyuapServer/logout?service=https://my.shengda.edu.cn/"
-  username_field: "username"
-  password_field: "password"
-  # 额外表单字段（例如 lt / execution / _eventId 等，按实际情况填）
-  extra_fields: {}
   # 登录成功后的页面里应出现的关键词，用于判断是否真的登录成功（留空则不校验）
   success_keywords: []
-  # 验证码字段名与提示语（登录页有验证码时填写）
-  captcha_field: "captcha"
+  # 验证码提示语（登录页有验证码时打印给用户看）
   captcha_hint: ""
   # 图片验证码端点（账号密码登录用）。2026-10-15 实测：
   #   GET {cas}/lyuapServer/kaptcha?_t=<毫秒时间戳>&uid=
@@ -50,7 +45,8 @@ cas:
   captcha_path: "/lyuapServer/kaptcha"
   # 登录方式：password=账号密码（默认）；wechat=微信扫码（等价于 login --wechat）
   login_mode: "password"
-  # 扫码拿到凭据后如何建立会话：auto=先试 REST 再回退 HTML 表单；rest；form
+  # 扫码拿到凭据后如何建立会话：auto / rest（两者等价，都走 POST /lyuapServer/v1/tickets）。
+  # 旧的 HTML 表单路径已于 2026-12 删除——升达登录页是 SPA，没有服务端渲染的表单。
   establish_strategy: "auto"
 
   # ---------------------------------------------------------------- 微信扫码

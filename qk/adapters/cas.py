@@ -1,18 +1,20 @@
-"""CAS 统一身份认证登录适配器。
+"""CAS 统一身份认证登录适配器（``cas.shengda.edu.cn/lyuapServer``）。
 
-流程（与学校门户线索一致：``cas.shengda.edu.cn/lyuapServer`` 一套 CAS）：
+**真实的建会话方式只有一条**：``POST /lyuapServer/v1/tickets``（表单编码），
+拿到 TGT 后 ``POST /v1/tickets/{TGT}`` 换 ticket，再用 ticket 回跳 service
+拿到 JSESSIONID 等 Cookie。三种登录取到的输入不同、出口相同：
 
-1. ``GET {login_url}?service={service}`` 取登录页，解析表单隐藏字段（``lt`` /
-   ``execution`` / ``_eventId`` 等）与是否出现验证码；
-2. ``POST {login_url}`` 提交账号密码，**不自动跟随重定向**，从 ``Location`` 抓 ticket；
-3. 请求 ``service?ticket=...`` 完成会话建立（服务端签发 JSESSIONID 等 Cookie）；
-4. 可选：请求一个需登录才能访问的页面（``cas.test_login_path``）确认会话真的有效。
+============  ==================================================
+扫码           ``loginType="3"``，密码**明文**，不带 ``id``/``code``
+账号密码       ``loginType=""``，密码 **RSA 加密**，带 ``id``(验证码 uid) / ``code``
+外部凭据       ``login_with_credentials``，走扫码那套（密码明文）
+============  ==================================================
 
-验证码策略（C3 要求两种情形都有明确提示）：
-
-* 登录页**没有**验证码 → 正常自动登录；
-* 登录页**有**验证码 → 抛 :class:`CaptchaRequiredError`，消息里给出两种可行做法
-  （在配置里填 ``credentials.captcha_code``，或在校园网下手动登录一次后复用会话）。
+历史上这里还有一套「GET 登录页 → 解析 ``<form>`` 隐藏字段 → 提交表单 → 从
+``Location`` 抓 ticket」的通用 CAS 流程。**2026-12 整段删除**：升达的登录页是
+SPA 外壳（``<div id="root">`` + JS 渲染，服务端 HTML 里一个 ``<input>`` 都没有），
+那条路径在本平台永远解析不出表单、也永远拿不到 ticket，只会把用户带进
+「表单提交后既没跳转也没 ticket」的死胡同。
 
 所有日志与异常均经过脱敏，密码与 ticket 不会出现在输出里。
 """
@@ -21,7 +23,6 @@ from __future__ import annotations
 
 import ipaddress
 import re
-from html import unescape
 from typing import Any, Mapping
 from urllib.parse import parse_qs, unquote, urlencode, urljoin, urlparse
 
@@ -30,25 +31,6 @@ from ..models import HttpResult, SessionInfo, mask_url
 from ..net import QkSession, TransportError
 from .base import AuthError, CaptchaRequiredError, LoginAdapter
 
-#: 表单里 ``name="..." value="..."`` 的字段
-_FORM_FIELD = re.compile(
-    r"""<input\b[^>]*\bname\s*=\s*["']?(?P<name>[^"'\s>]+)["']?[^>]*?\bvalue\s*=\s*["'](?P<value>[^"']*)["'][^>]*>""",
-    re.IGNORECASE,
-)
-_FORM_FIELD_REVERSED = re.compile(
-    r"""<input\b[^>]*\bvalue\s*=\s*["'](?P<value>[^"']*)["'][^>]*?\bname\s*=\s*["']?(?P<name>[^"'\s>]+)["']?[^>]*>""",
-    re.IGNORECASE,
-)
-_FORM_ACTION = re.compile(r"""<form\b[^>]*\baction\s*=\s*["']?(?P<action>[^"'\s>]+)["']?""", re.IGNORECASE)
-_CAPTCHA_HINTS = (
-    "captcha",
-    "validatecode",
-    "checkcode",
-    "verifycode",
-    "验证码",
-    "captchaimg",
-    "randcode",
-)
 _AUTH_FAIL_HINTS = (
     "用户名或密码错误",
     "账号或密码错误",
@@ -60,38 +42,6 @@ _AUTH_FAIL_HINTS = (
 )
 #: 登录成功页面上常见的“已登录”标志
 _LOGGED_IN_HINTS = ("退出", "注销", "logout", "欢迎", "个人中心", "选课")
-
-
-def extract_form_fields(html: str) -> dict[str, str]:
-    """解析登录页表单里的隐藏字段（``lt`` / ``execution`` / ``_eventId`` / ``service`` 等）。
-
-    同时兼容 ``name`` 在 ``value`` 前后两种写法。
-    """
-    if not html:
-        return {}
-    fields: dict[str, str] = {}
-    for match in _FORM_FIELD.finditer(html):
-        fields[match.group("name")] = unescape(match.group("value"))
-    for match in _FORM_FIELD_REVERSED.finditer(html):
-        fields.setdefault(match.group("name"), unescape(match.group("value")))
-    return fields
-
-
-def extract_form_action(html: str, default: str = "") -> str:
-    """解析登录表单的 ``action``，便于按真实提交地址发请求。"""
-    match = _FORM_ACTION.search(html or "")
-    if not match:
-        return default
-    action = unescape(match.group("action")).strip()
-    return action or default
-
-
-def detect_captcha(html: str, field_name: str = "captcha") -> bool:
-    """判断登录页是否要求验证码。"""
-    lowered = (html or "").lower()
-    if field_name and f'name="{field_name.lower()}"' in lowered:
-        return True
-    return any(hint.lower() in lowered for hint in _CAPTCHA_HINTS)
 
 
 def extract_ticket(text: str) -> str:
@@ -147,47 +97,21 @@ class CasLoginAdapter(LoginAdapter):
             raise AuthError(f"cas.login_url 不是有效地址：{self.config.cas.login_url}")
         return f"{parsed.scheme}://{parsed.netloc}"
 
-    def _login_form_url(self, service: str | None = None) -> str:
-        target = service if service is not None else self.config.cas.service
-        query = {"service": target} if target else {}
-        base = self.config.cas.login_url
-        if not query:
-            return base
-        joiner = "&" if "?" in base else "?"
-        return f"{base}{joiner}{urlencode(query)}"
-
-    def _credential_payload(self, html: str, *, user_name: str | None = None,
-                            password: str | None = None) -> dict[str, str]:
-        if user_name is None or password is None:
-            creds = self.config.require_credentials()
-            user_name = creds.student_id if user_name is None else user_name
-            password = creds.password if password is None else password
-            captcha_code = creds.captcha_code
-        else:
-            captcha_code = self.config.creds.captcha_code
-        fields = extract_form_fields(html)
-        # 只保留服务端下发的隐藏字段，避免把用户名/密码字段名重复写入
-        payload: dict[str, str] = {
-            key: value
-            for key, value in fields.items()
-            if key.lower() not in (self.config.cas.username_field.lower(), self.config.cas.password_field.lower())
-        }
-        payload[self.config.cas.username_field] = user_name
-        payload[self.config.cas.password_field] = password
-        if self.config.cas.service:
-            payload.setdefault("service", self.config.cas.service)
-        if captcha_code:
-            payload[self.config.cas.captcha_field] = captcha_code
-        payload.update(self.config.cas.extra_fields or {})
-        return payload
-
     # ------------------------------------------------------------------ 接口
     def login(self, *, dry_run: bool = False, credentials: tuple[str, str] | None = None,
-              service: str | None = None) -> SessionInfo:
-        """登录并返回会话信息。失败抛 :class:`AuthError` / :class:`CaptchaRequiredError`。
+              service: str | None = None, captcha_uid: str = "") -> SessionInfo:
+        """用**账号密码 + 图片验证码**登录（``POST /lyuapServer/v1/tickets``）。
+
+        失败抛 :class:`AuthError` / :class:`CaptchaRequiredError`。
 
         :param credentials: 可选 ``(账号, 密码)``；扫码登录等场景下用它替代配置文件凭据。
         :param service: 可选，覆盖 ``cas.service``（扫码凭据里带的 service 优先）。
+        :param captcha_uid: 取验证码时服务端下发的 ``uid``。它必须与 ``captcha_code``
+            成对提交（服务端靠它把「这张图」和「用户填的答案」对上），所以命令行
+            场景要把它一起传进来；图形界面自己取图，会带上。
+
+        本方法不再读登录页 HTML：升达的登录页是 SPA，服务端不渲染任何表单
+        （原因见模块文档）。
         """
         if dry_run:
             info = SessionInfo(ok=False, student_id=self.config.creds.student_id, message="演练模式：未发起登录请求")
@@ -202,89 +126,35 @@ class CasLoginAdapter(LoginAdapter):
         else:
             captcha_code = self.config.creds.captcha_code
 
-        form_url = self._login_form_url(service)
-        page = self.session.get(form_url)
-        if not page.ok:
-            raise AuthError(f"登录页无法访问（HTTP {page.status}）：{mask_url(form_url)}")
-
-        if detect_captcha(page.text, self.config.cas.captcha_field) and not captcha_code:
-            self._session_info = None
-            raise CaptchaRequiredError(
-                "登录页需要验证码，脚本无法自动识别。两种处理方式：\n"
-                "  1) 在校园网下打开登录页，把看到的验证码填进配置的 credentials.captcha_code"
-                "（或设置环境变量 QK_CAPTCHA_CODE）后重跑；\n"
-                f"  2) 或先手动登录一次，确认 {mask_url(form_url)} 是否需要验证码，并把结论反馈给开发者以增强识别。\n"
-                f"  验证码字段名：{self.config.cas.captcha_field}",
-                captcha_url=urljoin(form_url, "/lyuapServer/captcha"),
+        try:
+            return self.login_with_password(
+                user_name, password, captcha_code,
+                captcha_uid=captcha_uid, service=service,
             )
-
-        action = extract_form_action(page.text, default=form_url)
-        action_url = urljoin(form_url, action)
-        payload = self._credential_payload(page.text, user_name=user_name, password=password)
-
-        posted = self.session.post(action_url, data=payload, allow_redirects=False)
-        location = posted.headers.get("Location") or posted.headers.get("location") or ""
-        ticket = extract_ticket(location)
-        text = posted.text or ""
-
-        if looks_like_auth_failure(text):
-            self._session_info = None
-            raise AuthError(
-                "登录被拒绝：账号或密码不正确。请核对配置文件与环境变量里的学号/密码"
-                "（密码优先取环境变量 QK_PASSWORD）。"
-            )
-
-        if not ticket and not location:
-            # 提交后既没跳转也没有 ticket：通常是被打回登录页
-            if detect_captcha(text, self.config.cas.captcha_field):
+        except AuthError as exc:
+            # 服务端用 CODEFALSE 表示「这张验证码不对/已过期」。配置里压根没给验证码时，
+            # 用户多半还不知道要填，把这条错误翻成可操作的提示更好。
+            if not captcha_code and "验证码" in str(exc):
                 self._session_info = None
+                captcha_url = f"{self.cas_base()}/lyuapServer/kaptcha"
+                raise CaptchaRequiredError(
+                    "本平台登录需要图片验证码（服务端回了 CODEFALSE）。做法：\n"
+                    "  1) 命令行直接跑 python -m qk login：会取一张图存成 PNG 并提示你输入答案；\n"
+                    "  2) 图形界面「账号密码登录」页签：自动取图，填完答案即可登录；\n"
+                    "  3) 自己写代码：先 adapter.fetch_captcha() 拿到 uid 与图片，\n"
+                    "     再 login(captcha_uid=uid) 一起提交。\n"
+                    "验证码答案必须与「同一次取图」返回的 uid 成对提交，"
+                    "所以只设 credentials.captcha_code（或 QK_CAPTCHA_CODE）"
+                    "而不知道 uid 是登录不了的（验证码接口：%s）。" % captcha_url,
+                    captcha_url=captcha_url,
+                ) from exc
+            if captcha_code and not captcha_uid and "验证码" in str(exc):
                 raise AuthError(
-                    "登录未通过：提交后仍停留在需要验证码的登录页，最常见的原因是验证码错误或已过期。\n"
-                    "  请重新打开登录页获取新验证码，填入 credentials.captcha_code"
-                    f"（或环境变量 QK_CAPTCHA_CODE）后重试；字段名：{self.config.cas.captcha_field}"
-                )
-            self._session_info = None
-            raise AuthError(
-                "表单登录未通过：提交账号密码后服务器既没有跳转也没有下发 ticket。"
-                "注意升达的登录页是 SPA（没有服务端渲染的表单），这条路径在本平台通常无效，"
-                "扫码登录请依赖 /lyuapServer/v1/tickets；账号密码登录请核对 cas.login_url 是否正确。"
-            )
-
-        if ticket:
-            callback = self._build_callback(location, ticket)
-            final = self.session.get(callback)
-            if not final.ok:
-                raise AuthError(f"ticket 校验失败（HTTP {final.status}）：{mask_url(callback)}")
-            if looks_like_auth_failure(final.text):
-                self._session_info = None
-                raise AuthError("登录被拒绝：账号或密码不正确。")
-            text = final.text
-
-        if not self.session.cookies():
-            self._session_info = None
-            raise AuthError(
-                "登录流程结束但服务器没有下发会话 Cookie，无法继续。"
-                "请在校园网下用浏览器登录一次，核对 cas.login_url / cas.service 与真实地址是否一致。"
-            )
-
-        session_ok = True
-        if self.config.cas.test_login_path:
-            probe_url = urljoin(self.config.jwgl.base_url, self.config.cas.test_login_path)
-            probe = self.session.get(probe_url)
-            session_ok = probe.ok and looks_authenticated(probe.text, self.config.cas.success_keywords)
-            if not session_ok:
-                text = probe.text or text
-
-        info = SessionInfo(
-            ok=session_ok,
-            student_id=user_name,
-            cookies=self.session.cookies(),
-            service_url=self.config.cas.service,
-            message="登录成功" if session_ok else "登录后校验页面未通过，可能需要验证码或账号受限",
-        )
-        self._session_info = info
-        self._session_ok = session_ok
-        return info
+                    f"{exc}（本次没有传 captcha_uid：服务端无法把答案和那张图对上。"
+                    "命令行请用 python -m qk login 的交互式取图，"
+                    "或自己调用 login(captcha_uid=...)）"
+                ) from exc
+            raise
 
     def _derive_validate_url(self) -> str:
         """推导 ticket 校验端点：与 ``login_url`` 同主机，路径换成 ``/validate``。
@@ -497,40 +367,22 @@ class CasLoginAdapter(LoginAdapter):
                                strategy: str | None = None, login_type: str = "3") -> SessionInfo:
         """用外部凭据（例如微信扫码得到的账号密码）建立会话。
 
-        ``strategy``：``rest`` 只走 ``/v1/tickets``；``form`` 只走 HTML 表单；``auto``（默认）
-        先试 REST，失败再试表单，并在最终失败时同时给出两条路径的原因。
+        ``strategy`` 只接受 ``rest`` 或 ``auto``，两者现在是**同一件事**：都走
+        ``POST /lyuapServer/v1/tickets``。``auto`` 保留只是为了兼容旧配置文件。
 
-        注：升达的登录页是 **SPA 外壳**（没有 ``<form>``），因此该平台上 ``form`` 路径
-        实际上不可能成功——``rest`` 才是真实可用的建会话方式（依据是 CAS 登录页自身的
-        前端包，见 :meth:`login_with_rest` 的说明）。
+        旧版这里还有 ``form``（HTML 表单）与「REST 失败再退表单」的回退分支，
+        2026-12 一并删除：登录页是 SPA，表单路径解析不出任何字段，回退只会把
+        真正的 REST 错误盖住（依据见模块文档）。
         """
         if not user_name or not password:
             raise AuthError("凭据不完整（缺少账号或密码），无法建立会话。")
         chosen = (strategy or self.config.cas.establish_strategy or "auto").lower()
-
-        if chosen == "form":
-            return self.login(credentials=(user_name, password), service=service)
-        if chosen == "rest":
-            return self.login_with_rest(user_name, password, service=service, login_type=login_type)
-
-        try:
-            return self.login_with_rest(user_name, password, service=service, login_type=login_type)
-        except CaptchaRequiredError:
-            raise
-        except AuthError as rest_error:
-            try:
-                info = self.login(credentials=(user_name, password), service=service)
-                info.message = f"{info.message}（REST 不可用，已回退 HTML 表单；原因：{rest_error}）"
-                return info
-            except (AuthError, CaptchaRequiredError) as form_error:
-                raise AuthError(
-                    "扫码拿到了凭据，但两种建会话方式都没成功。\n"
-                    f"  1) REST（{self.config.cas.wechat.rest_tickets_path}）：{rest_error}\n"
-                    f"  2) HTML 表单（{mask_url(self.config.cas.login_url)}）：{form_error}\n"
-                    "  REST 才是本平台真实可用的建会话方式；表单路径只在登录页真的是"
-                    "服务端渲染表单时才可能成功（升达的登录页是 SPA，没有表单）。\n"
-                    "  可改用账号密码登录：python -m qk login（先在 config.yaml 填好学号与密码）"
-                ) from form_error
+        if chosen not in ("auto", "rest"):
+            raise AuthError(
+                f"establish_strategy 只支持 'auto' 或 'rest'（当前配置为 {chosen!r}）。"
+                "HTML 表单路径已在 2026-12 删除 —— 升达登录页是 SPA，没有服务端渲染的表单。"
+            )
+        return self.login_with_rest(user_name, password, service=service, login_type=login_type)
 
     # ------------------------------------------------------------ 图片验证码
     def fetch_captcha(self) -> tuple[str, bytes]:
@@ -886,9 +738,6 @@ def build_session_for_cas(config: AppConfig, **overrides: Any) -> QkSession:
 __all__ = [
     "CasLoginAdapter",
     "build_session_for_cas",
-    "detect_captcha",
-    "extract_form_action",
-    "extract_form_fields",
     "extract_ticket",
     "looks_authenticated",
     "looks_like_auth_failure",
